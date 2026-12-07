@@ -289,7 +289,7 @@ if freedreno_kmds.length() != 0 and freedreno_kmds != [ 'msm' ] and with_freedre
   endif
 endif
 
-if with_wrapper_vk and with_platform_android and not with_gallium and _vulkan_drivers == ['wrapper']
+if with_wrapper_vk and host_machine.system() == 'android' and not with_gallium and _vulkan_drivers == ['wrapper']
   system_has_kms_drm = false
 endif
 
