@@ -1,4 +1,6 @@
+#include <fcntl.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "wrapper_log.h"
 #include "wrapper_util.h"
