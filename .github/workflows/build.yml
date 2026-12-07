@@ -1,0 +1,63 @@
+name: Build Android Vulkan Wrapper (Bionic HAL)
+
+on:
+  push:
+    branches: [main, wrapper-25]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NDK_VERSION: r29
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip xz-utils pkg-config ninja-build \
+            bison flex python3 python3-pip python3-mako python3-packaging \
+            python3-yaml glslang-tools patchelf shellcheck gawk
+          python3 -m pip install --break-system-packages "meson>=1.5"
+
+      - name: Shellcheck packaging scripts
+        run: shellcheck packaging/*.sh
+
+      - name: Cache Android NDK ${{ env.NDK_VERSION }}
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/android-ndk-${{ env.NDK_VERSION }}
+          key: android-ndk-${{ env.NDK_VERSION }}-linux-x86_64
+
+      - name: Download Android NDK ${{ env.NDK_VERSION }}
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          sudo unzip -q /tmp/ndk.zip -d /opt
+          rm -f /tmp/ndk.zip
+
+      - name: Build and verify libvulkan_wrapper.so
+        env:
+          ANDROID_NDK_HOME: /opt/android-ndk-${{ env.NDK_VERSION }}
+        run: |
+          set -euo pipefail
+          bash packaging/build.sh "$ANDROID_NDK_HOME"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wrapper-bionic-android-arm64
+          path: |
+            dist/libvulkan_wrapper.so
+            dist/SHA256SUMS
