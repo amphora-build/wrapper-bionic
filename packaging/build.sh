@@ -35,10 +35,12 @@ ar = '$BIN/llvm-ar'
 strip = '$BIN/llvm-strip'
 pkg-config = 'pkg-config'
 
-[properties]
-pkg_config_libdir = ['$PWD/$BUILD/pkgconfig-empty']
+[built-in options]
 cpp_link_args = ['-static-libstdc++', '-Wl,-z,max-page-size=16384']
 c_link_args = ['-Wl,-z,max-page-size=16384']
+
+[properties]
+pkg_config_libdir = ['$PWD/$BUILD/pkgconfig-empty']
 
 [host_machine]
 system = 'android'
@@ -55,7 +57,7 @@ if [ ! -f "$BUILD/build.ninja" ]; then
         -Dvulkan-drivers=wrapper -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dvideo-codecs= \
         -Dllvm=disabled -Dzstd=disabled -Dlmsensors=disabled -Dperfetto=false \
         -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
-        -Dallow-fallback-for=expat,zlib --force-fallback-for=expat,zlib \
+        --force-fallback-for=expat,zlib \
         -Dexpat:default_library=static -Dzlib:default_library=static
 fi
 
