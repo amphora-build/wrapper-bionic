@@ -36,8 +36,8 @@ strip = '$BIN/llvm-strip'
 pkg-config = 'pkg-config'
 
 [built-in options]
-cpp_link_args = ['-static-libstdc++', '-Wl,-z,max-page-size=16384']
-c_link_args = ['-Wl,-z,max-page-size=16384']
+cpp_link_args = ['-static-libstdc++', '-Wl,--as-needed', '-Wl,-z,max-page-size=16384']
+c_link_args = ['-Wl,--as-needed', '-Wl,-z,max-page-size=16384']
 
 [properties]
 pkg_config_libdir = ['$PWD/$BUILD/pkgconfig-empty']
@@ -70,7 +70,7 @@ if command -v patchelf >/dev/null 2>&1; then
     patchelf --remove-rpath "$SO"
 fi
 
-bash "$ROOT/packaging/check-so.sh" "$SO"
+READELF="$BIN/llvm-readelf" bash "$ROOT/packaging/check-so.sh" "$SO"
 
 (
     cd "$OUT_DIR"
