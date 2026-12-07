@@ -592,6 +592,17 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
             if (strstr(engine_name, "DXVK"))
                supported_features->maintenance5 = true;
          }
+         if (is_d3d && !pdevice->base_supported_extensions.KHR_maintenance6) {
+            WRAPPER_LOG(info, "Faking VK_KHR_maintenance6 (base driver lacks it)");
+            pdevice->vk.supported_extensions.KHR_maintenance6 = true;
+            if (strstr(engine_name, "DXVK"))
+               supported_features->maintenance6 = true;
+         }
+         if (is_d3d && !pdevice->base_supported_extensions.KHR_load_store_op_none) {
+            WRAPPER_LOG(info, "Emulating VK_KHR_load_store_op_none (base EXT=%d)",
+                        pdevice->base_supported_extensions.EXT_load_store_op_none);
+            pdevice->vk.supported_extensions.KHR_load_store_op_none = true;
+         }
       }
 
       if (strstr(engine_name, "DXVK") && engine_version >= VK_MAKE_VERSION(2, 7, 0)) {
@@ -779,10 +790,18 @@ wrapper_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
              pdevice->vk.supported_extensions.EXT_dynamic_rendering_unused_attachments)
             ((VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT *)s)
                ->dynamicRenderingUnusedAttachments = VK_TRUE;
-         if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES &&
-             pdevice->vk.supported_extensions.KHR_maintenance5)
-            ((VkPhysicalDeviceMaintenance5Features *)s)->maintenance5 = VK_TRUE;
       }
+   }
+
+   vk_foreach_struct(s, pFeatures->pNext) {
+      if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES &&
+          !pdevice->base_supported_extensions.KHR_maintenance5 &&
+          pdevice->vk.supported_extensions.KHR_maintenance5)
+         ((VkPhysicalDeviceMaintenance5Features *)s)->maintenance5 = VK_TRUE;
+      if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES &&
+          !pdevice->base_supported_extensions.KHR_maintenance6 &&
+          pdevice->vk.supported_extensions.KHR_maintenance6)
+         ((VkPhysicalDeviceMaintenance6Features *)s)->maintenance6 = VK_TRUE;
    }
 }
 
@@ -950,6 +969,18 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
             vad->supportsNonZeroFirstInstance = VK_TRUE;
          }
          break;
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES:
+      {
+         if (!pdevice->base_supported_extensions.KHR_maintenance6 &&
+             pdevice->vk.supported_extensions.KHR_maintenance6) {
+            VkPhysicalDeviceMaintenance6Properties *m6 =
+               (VkPhysicalDeviceMaintenance6Properties *)prop;
+            m6->blockTexelViewCompatibleMultipleLayers = VK_FALSE;
+            m6->maxCombinedImageSamplerDescriptorCount = 1;
+            m6->fragmentShadingRateClampCombinerInputs = VK_FALSE;
+         }
+         break;
+      }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT:
       {
          VkPhysicalDeviceMapMemoryPlacedPropertiesEXT *placed_prop =

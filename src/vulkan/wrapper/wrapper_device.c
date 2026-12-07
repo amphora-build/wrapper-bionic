@@ -129,6 +129,14 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
       enable_extensions[(*enable_extension_count)++] =
          "VK_ARM_rasterization_order_attachment_access";
    }
+
+   if (device->vk.enabled_extensions.KHR_load_store_op_none &&
+       !device->vk.enabled_extensions.EXT_load_store_op_none &&
+       !device->physical->base_supported_extensions.KHR_load_store_op_none &&
+       device->physical->base_supported_extensions.EXT_load_store_op_none) {
+      enable_extensions[(*enable_extension_count)++] =
+         "VK_EXT_load_store_op_none";
+   }
 }
 
 static inline void
@@ -247,6 +255,12 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
              if (pdevice->base_supported_extensions.KHR_maintenance5)
                 break;
              WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceMaintenance5Features from pNext chain");
+             unlink_vk_struct(create_info, &current, &prev);
+             continue;
+          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES:
+             if (pdevice->base_supported_extensions.KHR_maintenance6)
+                break;
+             WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceMaintenance6Features from pNext chain");
              unlink_vk_struct(create_info, &current, &prev);
              continue;
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT:
@@ -3135,6 +3149,154 @@ wrapper_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint
       pDynamicOffsets);
 }
 
+/* ---- VK_KHR_maintenance6 emulation ------------------------------------------ */
+
+static void
+wrapper_bind_descriptor_sets_for_bp(VkCommandBuffer commandBuffer,
+                                    VkPipelineBindPoint bp,
+                                    const VkBindDescriptorSetsInfo *info)
+{
+   if (info->layout == VK_NULL_HANDLE || info->descriptorSetCount == 0)
+      return;
+
+   bool has_null = false;
+   for (uint32_t i = 0; i < info->descriptorSetCount; i++) {
+      if (info->pDescriptorSets[i] == VK_NULL_HANDLE) {
+         has_null = true;
+         break;
+      }
+   }
+   if (!has_null) {
+      wrapper_CmdBindDescriptorSets(commandBuffer, bp, info->layout,
+         info->firstSet, info->descriptorSetCount, info->pDescriptorSets,
+         info->dynamicOffsetCount, info->pDynamicOffsets);
+      return;
+   }
+
+   uint32_t i = 0;
+   while (i < info->descriptorSetCount) {
+      while (i < info->descriptorSetCount && info->pDescriptorSets[i] == VK_NULL_HANDLE)
+         i++;
+      uint32_t start = i;
+      while (i < info->descriptorSetCount && info->pDescriptorSets[i] != VK_NULL_HANDLE)
+         i++;
+      if (i > start) {
+         wrapper_CmdBindDescriptorSets(commandBuffer, bp, info->layout,
+            info->firstSet + start, i - start, &info->pDescriptorSets[start],
+            (start == 0 && i == info->descriptorSetCount) ? info->dynamicOffsetCount : 0,
+            (start == 0 && i == info->descriptorSetCount) ? info->pDynamicOffsets : NULL);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer,
+                                  const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   struct wrapper_device *device = wcb->device;
+
+   if (!device->fold_sets && device->physical->base_supported_extensions.KHR_maintenance6) {
+      if (device->dispatch_table.CmdBindDescriptorSets2) {
+         device->dispatch_table.CmdBindDescriptorSets2(wcb->dispatch_handle, pBindDescriptorSetsInfo);
+         return;
+      }
+      if (device->dispatch_table.CmdBindDescriptorSets2KHR) {
+         device->dispatch_table.CmdBindDescriptorSets2KHR(wcb->dispatch_handle, pBindDescriptorSetsInfo);
+         return;
+      }
+   }
+
+   if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      wrapper_bind_descriptor_sets_for_bp(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                          pBindDescriptorSetsInfo);
+   if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+      wrapper_bind_descriptor_sets_for_bp(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                          pBindDescriptorSetsInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+                             const VkPushConstantsInfo *pPushConstantsInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   struct wrapper_device *device = wcb->device;
+
+   if (!device->physical->raises_push_constant_limit && !device->bcn_bda &&
+       device->physical->base_supported_extensions.KHR_maintenance6) {
+      if (device->dispatch_table.CmdPushConstants2) {
+         device->dispatch_table.CmdPushConstants2(wcb->dispatch_handle, pPushConstantsInfo);
+         return;
+      }
+      if (device->dispatch_table.CmdPushConstants2KHR) {
+         device->dispatch_table.CmdPushConstants2KHR(wcb->dispatch_handle, pPushConstantsInfo);
+         return;
+      }
+   }
+
+   if (pPushConstantsInfo->layout == VK_NULL_HANDLE)
+      return;
+   wrapper_CmdPushConstants(commandBuffer, pPushConstantsInfo->layout,
+      pPushConstantsInfo->stageFlags, pPushConstantsInfo->offset,
+      pPushConstantsInfo->size, pPushConstantsInfo->pValues);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
+                                 const VkPushDescriptorSetInfo *pPushDescriptorSetInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   struct wrapper_device *device = wcb->device;
+
+   if (!device->emulate_push_descriptor &&
+       device->physical->base_supported_extensions.KHR_maintenance6) {
+      if (device->dispatch_table.CmdPushDescriptorSet2) {
+         device->dispatch_table.CmdPushDescriptorSet2(wcb->dispatch_handle, pPushDescriptorSetInfo);
+         return;
+      }
+      if (device->dispatch_table.CmdPushDescriptorSet2KHR) {
+         device->dispatch_table.CmdPushDescriptorSet2KHR(wcb->dispatch_handle, pPushDescriptorSetInfo);
+         return;
+      }
+   }
+
+   if (pPushDescriptorSetInfo->layout == VK_NULL_HANDLE)
+      return;
+   if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      wrapper_CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+         pPushDescriptorSetInfo->layout, pPushDescriptorSetInfo->set,
+         pPushDescriptorSetInfo->descriptorWriteCount, pPushDescriptorSetInfo->pDescriptorWrites);
+   if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+      wrapper_CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+         pPushDescriptorSetInfo->layout, pPushDescriptorSetInfo->set,
+         pPushDescriptorSetInfo->descriptorWriteCount, pPushDescriptorSetInfo->pDescriptorWrites);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
+                                             const VkPushDescriptorSetWithTemplateInfo *pInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   struct wrapper_device *device = wcb->device;
+
+   if (!device->emulate_push_descriptor &&
+       device->physical->base_supported_extensions.KHR_maintenance6) {
+      if (device->dispatch_table.CmdPushDescriptorSetWithTemplate2) {
+         device->dispatch_table.CmdPushDescriptorSetWithTemplate2(wcb->dispatch_handle, pInfo);
+         return;
+      }
+      if (device->dispatch_table.CmdPushDescriptorSetWithTemplate2KHR) {
+         device->dispatch_table.CmdPushDescriptorSetWithTemplate2KHR(wcb->dispatch_handle, pInfo);
+         return;
+      }
+   }
+
+   if (pInfo->layout == VK_NULL_HANDLE)
+      return;
+   wrapper_CmdPushDescriptorSetWithTemplateKHR(commandBuffer, pInfo->descriptorUpdateTemplate,
+      pInfo->layout, pInfo->set, pInfo->pData);
+}
+
 static VkResult
 wrapper_create_update_template(struct wrapper_device *device,
    const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo,
@@ -3672,6 +3834,29 @@ wrapper_lookup_image_view(struct wrapper_device *device, VkImageView handle,
    return found;
 }
 
+static inline bool
+wrapper_needs_load_store_op_none_lowering(const struct wrapper_device *device)
+{
+   return !device->physical->base_supported_extensions.KHR_load_store_op_none &&
+          !device->physical->base_supported_extensions.EXT_load_store_op_none;
+}
+
+static inline VkAttachmentLoadOp
+wrapper_lower_load_op(const struct wrapper_device *device, VkAttachmentLoadOp op)
+{
+   if (op == VK_ATTACHMENT_LOAD_OP_NONE && wrapper_needs_load_store_op_none_lowering(device))
+      return VK_ATTACHMENT_LOAD_OP_LOAD;
+   return op;
+}
+
+static inline VkAttachmentStoreOp
+wrapper_lower_store_op(const struct wrapper_device *device, VkAttachmentStoreOp op)
+{
+   if (op == VK_ATTACHMENT_STORE_OP_NONE && wrapper_needs_load_store_op_none_lowering(device))
+      return VK_ATTACHMENT_STORE_OP_STORE;
+   return op;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
                           const VkRenderingInfo *pRenderingInfo)
@@ -3681,6 +3866,53 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
 
    if (device->dispatch_table.CmdBeginRendering) {
+      if (wrapper_needs_load_store_op_none_lowering(device) &&
+          pRenderingInfo->colorAttachmentCount <= WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS) {
+         VkRenderingInfo info = *pRenderingInfo;
+         VkRenderingAttachmentInfo colors[WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS];
+         VkRenderingAttachmentInfo depth, stencil;
+         bool modified = false;
+
+         for (uint32_t i = 0; i < info.colorAttachmentCount; i++) {
+            colors[i] = info.pColorAttachments[i];
+            VkAttachmentLoadOp lo = wrapper_lower_load_op(device, colors[i].loadOp);
+            VkAttachmentStoreOp so = wrapper_lower_store_op(device, colors[i].storeOp);
+            if (lo != colors[i].loadOp || so != colors[i].storeOp) {
+               colors[i].loadOp = lo;
+               colors[i].storeOp = so;
+               modified = true;
+            }
+         }
+         if (info.pDepthAttachment) {
+            depth = *info.pDepthAttachment;
+            VkAttachmentLoadOp lo = wrapper_lower_load_op(device, depth.loadOp);
+            VkAttachmentStoreOp so = wrapper_lower_store_op(device, depth.storeOp);
+            if (lo != depth.loadOp || so != depth.storeOp) {
+               depth.loadOp = lo;
+               depth.storeOp = so;
+               info.pDepthAttachment = &depth;
+               modified = true;
+            }
+         }
+         if (info.pStencilAttachment) {
+            stencil = *info.pStencilAttachment;
+            VkAttachmentLoadOp lo = wrapper_lower_load_op(device, stencil.loadOp);
+            VkAttachmentStoreOp so = wrapper_lower_store_op(device, stencil.storeOp);
+            if (lo != stencil.loadOp || so != stencil.storeOp) {
+               stencil.loadOp = lo;
+               stencil.storeOp = so;
+               info.pStencilAttachment = &stencil;
+               modified = true;
+            }
+         }
+         if (modified) {
+            if (info.colorAttachmentCount)
+               info.pColorAttachments = colors;
+            device->dispatch_table.CmdBeginRendering(wcb->dispatch_handle, &info);
+            wcb->dynamic_rendering_active = true;
+            return;
+         }
+      }
       device->dispatch_table.CmdBeginRendering(wcb->dispatch_handle,
                                                 pRenderingInfo);
       wcb->dynamic_rendering_active = true;
@@ -3730,8 +3962,8 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
       attachments[attachment_count++] = (VkAttachmentDescription) {
          .format = view.format,
          .samples = view.samples,
-         .loadOp = src->loadOp,
-         .storeOp = src->storeOp,
+         .loadOp = wrapper_lower_load_op(device, src->loadOp),
+         .storeOp = wrapper_lower_store_op(device, src->storeOp),
          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
          .initialLayout = src->imageLayout,
@@ -3798,11 +4030,11 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
       attachments[attachment_count++] = (VkAttachmentDescription) {
          .format = view.format,
          .samples = view.samples,
-         .loadOp = depth_src ? depth_src->loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-         .storeOp = depth_src ? depth_src->storeOp : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-         .stencilLoadOp = stencil_src ? stencil_src->loadOp
+         .loadOp = depth_src ? wrapper_lower_load_op(device, depth_src->loadOp) : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .storeOp = depth_src ? wrapper_lower_store_op(device, depth_src->storeOp) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .stencilLoadOp = stencil_src ? wrapper_lower_load_op(device, stencil_src->loadOp)
                                       : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-         .stencilStoreOp = stencil_src ? stencil_src->storeOp
+         .stencilStoreOp = stencil_src ? wrapper_lower_store_op(device, stencil_src->storeOp)
                                        : VK_ATTACHMENT_STORE_OP_DONT_CARE,
          .initialLayout = ds_src->imageLayout,
          .finalLayout = ds_src->imageLayout,
