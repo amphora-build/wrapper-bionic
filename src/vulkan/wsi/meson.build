@@ -9,7 +9,7 @@ if dep_libdrm.found()
   files_vulkan_wsi += files('wsi_common_drm.c')
 endif
 
-if with_wrapper_vk
+if with_wrapper_vk and not with_platform_android
   files_vulkan_wsi += files('wsi_common_android.c')
 endif
 
