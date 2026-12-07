@@ -1359,10 +1359,15 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    device->buffer_table = _mesa_hash_table_u64_create(NULL);
    device->device_only_memory = _mesa_hash_table_u64_create(NULL);
    device->fence_table = _mesa_hash_table_u64_create(NULL);
+   device->dsl_dyn_table = _mesa_hash_table_u64_create(NULL);
+   device->pl_dyn_table = _mesa_hash_table_u64_create(NULL);
    
    simple_mtx_init(&device->resource_mutex, mtx_plain);
    simple_mtx_init(&device->bcn_gpu_mutex, mtx_plain);
    simple_mtx_init(&device->query_reset_mutex, mtx_plain);
+   simple_mtx_init(&device->layout_dyn_mutex, mtx_plain);
+   if (pthread_rwlock_init(&device->disk_pc_lock, NULL) == 0)
+      device->disk_pc_lock_init = true;
    device->physical = physical_device;
 
    vk_device_dispatch_table_from_entrypoints(
@@ -1726,6 +1731,54 @@ if (pdf2 && pdf2->features.f) { \
    }
    if (bc6h_hdr && !used_fallback_create)
       WRAPPER_LOG(info, "BCn policy: BC6H stored as ASTC 4x4 HDR");
+
+   /* Initialize persistent disk-backed VkPipelineCache (bridging fossilize-replay
+    * and warm launches on proprietary drivers like Mali without implicit disk cache). */
+   if (debug_get_bool_option("WRAPPER_PIPELINE_CACHE", true) &&
+       device->disk_pc_lock_init &&
+       device->dispatch_table.CreatePipelineCache &&
+       device->dispatch_table.GetPipelineCacheData &&
+       device->dispatch_table.MergePipelineCaches) {
+      const VkPhysicalDeviceProperties *p = &physical_device->properties2.properties;
+      char uuid[33];
+      for (int i = 0; i < 16; i++)
+         snprintf(uuid + 2 * i, 3, "%02x", p->pipelineCacheUUID[i]);
+      snprintf(device->disk_pc_path, sizeof(device->disk_pc_path),
+               "%s/wrapper_vk_pc_%s_%04x_%04x_%08x_v4.bin",
+               wrapper_get_cache_dir(), uuid, p->vendorID, p->deviceID, p->driverVersion);
+
+      void *initial_data = NULL;
+      size_t initial_size = 0;
+      FILE *f = fopen(device->disk_pc_path, "rb");
+      if (f) {
+         if (fseek(f, 0, SEEK_END) == 0) {
+            long sz = ftell(f);
+            if (sz > 0 && sz <= (64L * 1024L * 1024L) && fseek(f, 0, SEEK_SET) == 0) {
+               initial_data = malloc((size_t)sz);
+               if (initial_data && fread(initial_data, 1, (size_t)sz, f) == (size_t)sz) {
+                  initial_size = (size_t)sz;
+               } else {
+                  free(initial_data);
+                  initial_data = NULL;
+               }
+            }
+         }
+         fclose(f);
+      }
+      VkPipelineCacheCreateInfo pcci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+         .initialDataSize = initial_size,
+         .pInitialData = initial_data,
+      };
+      if (device->dispatch_table.CreatePipelineCache(device->dispatch_handle, &pcci,
+                                                     NULL, &device->disk_pipeline_cache) != VK_SUCCESS)
+         device->disk_pipeline_cache = VK_NULL_HANDLE;
+      else
+         WRAPPER_LOG(info, "Disk VkPipelineCache loaded (%zu bytes) from %s",
+                     initial_size, device->disk_pc_path);
+      free(initial_data);
+   }
+
    wrapper_emit_diag(physical_device, pCreateInfo, VK_SUCCESS);
 
    *pDevice = wrapper_device_to_handle(device);
@@ -1849,6 +1902,141 @@ wrapper_BindBufferMemory(VkDevice _device,
    return VK_SUCCESS;
 }
 
+const char *
+wrapper_get_cache_dir(void)
+{
+   const char *d = getenv("WRAPPER_CACHE_DIR");
+   if (d && d[0])
+      return d;
+   d = getenv("MESA_SHADER_CACHE_DIR");
+   if (d && d[0])
+      return d;
+   d = getenv("XDG_CACHE_HOME");
+   if (d && d[0])
+      return d;
+   d = getenv("TMPDIR");
+   if (d && d[0])
+      return d;
+   return "/data/data/app.gamenative/files/imagefs/usr/cache";
+}
+
+static void
+wrapper_disk_pc_save_locked(struct wrapper_device *device)
+{
+   if (device->disk_pipeline_cache == VK_NULL_HANDLE || !device->disk_pc_path[0])
+      return;
+   size_t out = 0;
+   if (device->dispatch_table.GetPipelineCacheData(
+          device->dispatch_handle, device->disk_pipeline_cache, &out, NULL) != VK_SUCCESS ||
+       out == 0 || out > (64u * 1024u * 1024u))
+      return;
+   void *data = malloc(out);
+   if (!data)
+      return;
+   if (device->dispatch_table.GetPipelineCacheData(
+          device->dispatch_handle, device->disk_pipeline_cache, &out, data) == VK_SUCCESS &&
+       out > 0) {
+      mkdir(wrapper_get_cache_dir(), 0755);
+      char tmp[544];
+      snprintf(tmp, sizeof(tmp), "%s.%d.tmp", device->disk_pc_path, (int)getpid());
+      FILE *f = fopen(tmp, "wb");
+      bool ok = f && fwrite(data, 1, out, f) == out;
+      if (f)
+         ok = (fclose(f) == 0) && ok;
+      if (!ok || rename(tmp, device->disk_pc_path) != 0)
+         remove(tmp);
+   }
+   free(data);
+}
+
+static void
+wrapper_disk_pc_note_pipelines(struct wrapper_device *device,
+                               VkPipelineCache app_cache,
+                               uint32_t count)
+{
+   if (device->disk_pipeline_cache == VK_NULL_HANDLE || !count)
+      return;
+   uint32_t total = __atomic_add_fetch(&device->disk_pc_pending, count, __ATOMIC_RELAXED);
+   if (total < 64)
+      return;
+   if (pthread_rwlock_trywrlock(&device->disk_pc_lock) != 0)
+      return;
+   if (device->disk_pc_pending >= 64) {
+      __atomic_store_n(&device->disk_pc_pending, 0, __ATOMIC_RELAXED);
+      if (app_cache != VK_NULL_HANDLE && app_cache != device->disk_pipeline_cache) {
+         device->dispatch_table.MergePipelineCaches(
+            device->dispatch_handle, device->disk_pipeline_cache, 1, &app_cache);
+      }
+      wrapper_disk_pc_save_locked(device);
+   }
+   pthread_rwlock_unlock(&device->disk_pc_lock);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreatePipelineCache(VkDevice _device,
+                            const VkPipelineCacheCreateInfo *pCreateInfo,
+                            const VkAllocationCallbacks *pAllocator,
+                            VkPipelineCache *pPipelineCache)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   VkResult res = device->dispatch_table.CreatePipelineCache(
+      device->dispatch_handle, pCreateInfo, pAllocator, pPipelineCache);
+   if (res == VK_SUCCESS &&
+       device->disk_pipeline_cache != VK_NULL_HANDLE &&
+       pCreateInfo && pCreateInfo->initialDataSize == 0) {
+      pthread_rwlock_rdlock(&device->disk_pc_lock);
+      device->dispatch_table.MergePipelineCaches(
+         device->dispatch_handle, *pPipelineCache, 1, &device->disk_pipeline_cache);
+      pthread_rwlock_unlock(&device->disk_pc_lock);
+   }
+   return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_DestroyPipelineCache(VkDevice _device,
+                             VkPipelineCache pipelineCache,
+                             const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   if (pipelineCache != VK_NULL_HANDLE &&
+       device->disk_pipeline_cache != VK_NULL_HANDLE &&
+       pipelineCache != device->disk_pipeline_cache) {
+      pthread_rwlock_wrlock(&device->disk_pc_lock);
+      device->dispatch_table.MergePipelineCaches(
+         device->dispatch_handle, device->disk_pipeline_cache, 1, &pipelineCache);
+      wrapper_disk_pc_save_locked(device);
+      __atomic_store_n(&device->disk_pc_pending, 0, __ATOMIC_RELAXED);
+      pthread_rwlock_unlock(&device->disk_pc_lock);
+   }
+   device->dispatch_table.DestroyPipelineCache(
+      device->dispatch_handle, pipelineCache, pAllocator);
+}
+
+static const void *
+wrapper_strip_bind_memory_status(void *mem, const void *pNext,
+                                 const VkBindMemoryStatus **out_status)
+{
+   *out_status = vk_find_struct_const(pNext, BIND_MEMORY_STATUS);
+   if (!*out_status)
+      return pNext;
+   const VkBaseInStructure *in = pNext;
+   VkBaseOutStructure *head = NULL, *tail = NULL;
+   for (; in != NULL; in = in->pNext) {
+      if (in->sType == VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS)
+         continue;
+      VkBaseOutStructure *copy = ralloc_memdup(mem, in, vk_structure_type_size(in));
+      if (!copy)
+         return NULL;
+      copy->pNext = NULL;
+      if (!head)
+         head = copy;
+      else
+         tail->pNext = copy;
+      tail = copy;
+   }
+   return head;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_BindBufferMemory2(VkDevice _device,
                           uint32_t bindInfoCount,
@@ -1856,9 +2044,42 @@ wrapper_BindBufferMemory2(VkDevice _device,
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
    VkResult res;
+   void *mem_ctx = NULL;
+   const VkBindBufferMemoryInfo *driver_infos = pBindInfos;
+   const VkBindMemoryStatus **statuses = NULL;
+
+   if (!device->physical->base_supported_extensions.KHR_maintenance6 && bindInfoCount) {
+      bool any_status = false;
+      for (uint32_t i = 0; i < bindInfoCount; i++) {
+         if (vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS)) {
+            any_status = true;
+            break;
+         }
+      }
+      if (any_status) {
+         mem_ctx = ralloc_context(NULL);
+         VkBindBufferMemoryInfo *copy = ralloc_array(mem_ctx, VkBindBufferMemoryInfo, bindInfoCount);
+         statuses = rzalloc_array(mem_ctx, const VkBindMemoryStatus *, bindInfoCount);
+         if (copy && statuses) {
+            for (uint32_t i = 0; i < bindInfoCount; i++) {
+               copy[i] = pBindInfos[i];
+               copy[i].pNext = wrapper_strip_bind_memory_status(mem_ctx, pBindInfos[i].pNext, &statuses[i]);
+            }
+            driver_infos = copy;
+         }
+      }
+   }
 
    res = device->dispatch_table.BindBufferMemory2(device->dispatch_handle,
-      bindInfoCount, pBindInfos);
+      bindInfoCount, driver_infos);
+
+   if (statuses) {
+      for (uint32_t i = 0; i < bindInfoCount; i++) {
+         if (statuses[i] && statuses[i]->pResult)
+            *statuses[i]->pResult = res;
+      }
+   }
+   ralloc_free(mem_ctx);
 
    if (res != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed to bind buffer memory2, res %d", res);
@@ -1876,6 +2097,51 @@ wrapper_BindBufferMemory2(VkDevice _device,
    }
 
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_BindImageMemory2(VkDevice _device,
+                         uint32_t bindInfoCount,
+                         const VkBindImageMemoryInfo *pBindInfos)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   void *mem_ctx = NULL;
+   const VkBindImageMemoryInfo *driver_infos = pBindInfos;
+   const VkBindMemoryStatus **statuses = NULL;
+
+   if (!device->physical->base_supported_extensions.KHR_maintenance6 && bindInfoCount) {
+      bool any_status = false;
+      for (uint32_t i = 0; i < bindInfoCount; i++) {
+         if (vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS)) {
+            any_status = true;
+            break;
+         }
+      }
+      if (any_status) {
+         mem_ctx = ralloc_context(NULL);
+         VkBindImageMemoryInfo *copy = ralloc_array(mem_ctx, VkBindImageMemoryInfo, bindInfoCount);
+         statuses = rzalloc_array(mem_ctx, const VkBindMemoryStatus *, bindInfoCount);
+         if (copy && statuses) {
+            for (uint32_t i = 0; i < bindInfoCount; i++) {
+               copy[i] = pBindInfos[i];
+               copy[i].pNext = wrapper_strip_bind_memory_status(mem_ctx, pBindInfos[i].pNext, &statuses[i]);
+            }
+            driver_infos = copy;
+         }
+      }
+   }
+
+   VkResult res = device->dispatch_table.BindImageMemory2(device->dispatch_handle,
+      bindInfoCount, driver_infos);
+
+   if (statuses) {
+      for (uint32_t i = 0; i < bindInfoCount; i++) {
+         if (statuses[i] && statuses[i]->pResult)
+            *statuses[i]->pResult = res;
+      }
+   }
+   ralloc_free(mem_ctx);
+   return res;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2565,6 +2831,21 @@ wrapper_GetDeviceQueue2(VkDevice _device, const VkDeviceQueueInfo2* pQueueInfo,
  * equivalent. */
 
 VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                           VkDeviceSize offset, VkIndexType indexType) {
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   struct wrapper_device *device = wcb->device;
+
+   if (buffer == VK_NULL_HANDLE && device->emulate_null_descriptor &&
+       device->null_buffer != VK_NULL_HANDLE) {
+      buffer = device->null_buffer;
+      offset = 0;
+   }
+
+   device->dispatch_table.CmdBindIndexBuffer(wcb->dispatch_handle, buffer, offset, indexType);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer buffer,
                                VkDeviceSize offset, VkDeviceSize size,
                                VkIndexType indexType) {
@@ -2915,8 +3196,22 @@ wrapper_CreateDescriptorSetLayout(VkDevice _device,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    VkResult r = wrapper_create_descriptor_set_layout(_device, pCreateInfo, pAllocator,
                                                      pSetLayout);
-   if (r == VK_SUCCESS && device->fold_sets)
-      wrapper_fold_note_layout(device, pCreateInfo, *pSetLayout);
+   if (r == VK_SUCCESS) {
+      if (device->fold_sets)
+         wrapper_fold_note_layout(device, pCreateInfo, *pSetLayout);
+      uint32_t dyn_count = 0;
+      for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+         VkDescriptorType dt = pCreateInfo->pBindings[i].descriptorType;
+         if (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+             dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+            dyn_count += pCreateInfo->pBindings[i].descriptorCount;
+      }
+      simple_mtx_lock(&device->layout_dyn_mutex);
+      _mesa_hash_table_u64_insert(device->dsl_dyn_table,
+                                  (uint64_t)*pSetLayout,
+                                  (void *)(uintptr_t)(dyn_count + 1));
+      simple_mtx_unlock(&device->layout_dyn_mutex);
+   }
    return r;
 }
 
@@ -2988,6 +3283,11 @@ wrapper_DestroyDescriptorSetLayout(VkDevice _device,
       }
       simple_mtx_unlock(&device->push_mutex);
    }
+   if (descriptorSetLayout) {
+      simple_mtx_lock(&device->layout_dyn_mutex);
+      _mesa_hash_table_u64_remove(device->dsl_dyn_table, (uint64_t)descriptorSetLayout);
+      simple_mtx_unlock(&device->layout_dyn_mutex);
+   }
    device->dispatch_table.DestroyDescriptorSetLayout(device->dispatch_handle,
       descriptorSetLayout, pAllocator);
 }
@@ -3032,7 +3332,26 @@ wrapper_CreatePipelineLayout(VkDevice _device,
                                             pPipelineLayout, &r))
       r = device->dispatch_table.CreatePipelineLayout(
          device->dispatch_handle, pCreateInfo, pAllocator, pPipelineLayout);
-   if (r != VK_SUCCESS || !device->emulate_push_descriptor)
+   if (r != VK_SUCCESS)
+      return r;
+
+   {
+      struct wrapper_pl_dyn *dyn = calloc(1, sizeof(*dyn) +
+                                          sizeof(uint32_t) * pCreateInfo->setLayoutCount);
+      if (dyn) {
+         dyn->set_count = pCreateInfo->setLayoutCount;
+         simple_mtx_lock(&device->layout_dyn_mutex);
+         for (uint32_t i = 0; i < dyn->set_count; i++) {
+            void *v = _mesa_hash_table_u64_search(device->dsl_dyn_table,
+                                                  (uint64_t)pCreateInfo->pSetLayouts[i]);
+            dyn->counts[i] = v ? (uint32_t)((uintptr_t)v - 1) : 0;
+         }
+         _mesa_hash_table_u64_insert(device->pl_dyn_table, (uint64_t)*pPipelineLayout, dyn);
+         simple_mtx_unlock(&device->layout_dyn_mutex);
+      }
+   }
+
+   if (!device->emulate_push_descriptor)
       return r;
 
    struct wrapper_push_pl *rec = calloc(1, sizeof(*rec));
@@ -3069,6 +3388,16 @@ wrapper_DestroyPipelineLayout(VkDevice _device, VkPipelineLayout pipelineLayout,
          free(rec);
       }
       simple_mtx_unlock(&device->push_mutex);
+   }
+   if (pipelineLayout) {
+      simple_mtx_lock(&device->layout_dyn_mutex);
+      struct wrapper_pl_dyn *dyn = _mesa_hash_table_u64_search(
+         device->pl_dyn_table, (uint64_t)pipelineLayout);
+      if (dyn) {
+         _mesa_hash_table_u64_remove(device->pl_dyn_table, (uint64_t)pipelineLayout);
+         free(dyn);
+      }
+      simple_mtx_unlock(&device->layout_dyn_mutex);
    }
    if (device->fold_sets && pipelineLayout)
       wrapper_fold_destroy_pipeline_layout(device, pipelineLayout);
@@ -3149,14 +3478,21 @@ wrapper_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint
       pDynamicOffsets);
 }
 
-/* ---- VK_KHR_maintenance6 emulation ------------------------------------------ */
+/* ---- VK_KHR_maintenance6 emulation ------------------------------------------
+ * Always lower *2 entrypoints through the wrapper's v1 entrypoints so BCn BDA
+ * tracking, descriptor-set folding, push-constant clamping, and push-descriptor
+ * emulation are never bypassed. */
 
 static void
 wrapper_bind_descriptor_sets_for_bp(VkCommandBuffer commandBuffer,
                                     VkPipelineBindPoint bp,
                                     const VkBindDescriptorSetsInfo *info)
 {
-   if (info->layout == VK_NULL_HANDLE || info->descriptorSetCount == 0)
+   if (info->layout == VK_NULL_HANDLE) {
+      WRAPPER_LOG(warn, "CmdBindDescriptorSets2 called with VK_NULL_HANDLE layout");
+      return;
+   }
+   if (info->descriptorSetCount == 0)
       return;
 
    bool has_null = false;
@@ -3173,40 +3509,58 @@ wrapper_bind_descriptor_sets_for_bp(VkCommandBuffer commandBuffer,
       return;
    }
 
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   struct wrapper_device *device = wcb->device;
+   uint32_t set_dyn_counts[32] = { 0 };
+   uint32_t *dyn_counts_ptr = set_dyn_counts;
+   uint32_t *heap_counts = NULL;
+
+   if (info->dynamicOffsetCount > 0) {
+      if (info->descriptorSetCount > 32)
+         heap_counts = calloc(info->descriptorSetCount, sizeof(uint32_t));
+      if (heap_counts)
+         dyn_counts_ptr = heap_counts;
+      simple_mtx_lock(&device->layout_dyn_mutex);
+      struct wrapper_pl_dyn *pl = _mesa_hash_table_u64_search(
+         device->pl_dyn_table, (uint64_t)info->layout);
+      if (pl) {
+         for (uint32_t k = 0; k < info->descriptorSetCount; k++) {
+            uint32_t set_idx = info->firstSet + k;
+            if (set_idx < pl->set_count)
+               dyn_counts_ptr[k] = pl->counts[set_idx];
+         }
+      }
+      simple_mtx_unlock(&device->layout_dyn_mutex);
+   }
+
    uint32_t i = 0;
+   uint32_t dyn_cursor = 0;
    while (i < info->descriptorSetCount) {
       while (i < info->descriptorSetCount && info->pDescriptorSets[i] == VK_NULL_HANDLE)
          i++;
       uint32_t start = i;
-      while (i < info->descriptorSetCount && info->pDescriptorSets[i] != VK_NULL_HANDLE)
+      uint32_t seg_dyn = 0;
+      while (i < info->descriptorSetCount && info->pDescriptorSets[i] != VK_NULL_HANDLE) {
+         seg_dyn += dyn_counts_ptr[i];
          i++;
+      }
       if (i > start) {
+         uint32_t avail = (dyn_cursor < info->dynamicOffsetCount)
+            ? (info->dynamicOffsetCount - dyn_cursor) : 0;
+         uint32_t pass_dyn = MIN2(seg_dyn, avail);
          wrapper_CmdBindDescriptorSets(commandBuffer, bp, info->layout,
             info->firstSet + start, i - start, &info->pDescriptorSets[start],
-            (start == 0 && i == info->descriptorSetCount) ? info->dynamicOffsetCount : 0,
-            (start == 0 && i == info->descriptorSetCount) ? info->pDynamicOffsets : NULL);
+            pass_dyn, pass_dyn ? &info->pDynamicOffsets[dyn_cursor] : NULL);
+         dyn_cursor += pass_dyn;
       }
    }
+   free(heap_counts);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer,
                                   const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo)
 {
-   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   struct wrapper_device *device = wcb->device;
-
-   if (!device->fold_sets && device->physical->base_supported_extensions.KHR_maintenance6) {
-      if (device->dispatch_table.CmdBindDescriptorSets2) {
-         device->dispatch_table.CmdBindDescriptorSets2(wcb->dispatch_handle, pBindDescriptorSetsInfo);
-         return;
-      }
-      if (device->dispatch_table.CmdBindDescriptorSets2KHR) {
-         device->dispatch_table.CmdBindDescriptorSets2KHR(wcb->dispatch_handle, pBindDescriptorSetsInfo);
-         return;
-      }
-   }
-
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
       wrapper_bind_descriptor_sets_for_bp(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                           pBindDescriptorSetsInfo);
@@ -3219,23 +3573,10 @@ VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                              const VkPushConstantsInfo *pPushConstantsInfo)
 {
-   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   struct wrapper_device *device = wcb->device;
-
-   if (!device->physical->raises_push_constant_limit && !device->bcn_bda &&
-       device->physical->base_supported_extensions.KHR_maintenance6) {
-      if (device->dispatch_table.CmdPushConstants2) {
-         device->dispatch_table.CmdPushConstants2(wcb->dispatch_handle, pPushConstantsInfo);
-         return;
-      }
-      if (device->dispatch_table.CmdPushConstants2KHR) {
-         device->dispatch_table.CmdPushConstants2KHR(wcb->dispatch_handle, pPushConstantsInfo);
-         return;
-      }
-   }
-
-   if (pPushConstantsInfo->layout == VK_NULL_HANDLE)
+   if (pPushConstantsInfo->layout == VK_NULL_HANDLE) {
+      WRAPPER_LOG(warn, "CmdPushConstants2 called with VK_NULL_HANDLE layout");
       return;
+   }
    wrapper_CmdPushConstants(commandBuffer, pPushConstantsInfo->layout,
       pPushConstantsInfo->stageFlags, pPushConstantsInfo->offset,
       pPushConstantsInfo->size, pPushConstantsInfo->pValues);
@@ -3245,23 +3586,10 @@ VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
                                  const VkPushDescriptorSetInfo *pPushDescriptorSetInfo)
 {
-   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   struct wrapper_device *device = wcb->device;
-
-   if (!device->emulate_push_descriptor &&
-       device->physical->base_supported_extensions.KHR_maintenance6) {
-      if (device->dispatch_table.CmdPushDescriptorSet2) {
-         device->dispatch_table.CmdPushDescriptorSet2(wcb->dispatch_handle, pPushDescriptorSetInfo);
-         return;
-      }
-      if (device->dispatch_table.CmdPushDescriptorSet2KHR) {
-         device->dispatch_table.CmdPushDescriptorSet2KHR(wcb->dispatch_handle, pPushDescriptorSetInfo);
-         return;
-      }
-   }
-
-   if (pPushDescriptorSetInfo->layout == VK_NULL_HANDLE)
+   if (pPushDescriptorSetInfo->layout == VK_NULL_HANDLE) {
+      WRAPPER_LOG(warn, "CmdPushDescriptorSet2 called with VK_NULL_HANDLE layout");
       return;
+   }
    if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
       wrapper_CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
          pPushDescriptorSetInfo->layout, pPushDescriptorSetInfo->set,
@@ -3276,23 +3604,10 @@ VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
                                              const VkPushDescriptorSetWithTemplateInfo *pInfo)
 {
-   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   struct wrapper_device *device = wcb->device;
-
-   if (!device->emulate_push_descriptor &&
-       device->physical->base_supported_extensions.KHR_maintenance6) {
-      if (device->dispatch_table.CmdPushDescriptorSetWithTemplate2) {
-         device->dispatch_table.CmdPushDescriptorSetWithTemplate2(wcb->dispatch_handle, pInfo);
-         return;
-      }
-      if (device->dispatch_table.CmdPushDescriptorSetWithTemplate2KHR) {
-         device->dispatch_table.CmdPushDescriptorSetWithTemplate2KHR(wcb->dispatch_handle, pInfo);
-         return;
-      }
-   }
-
-   if (pInfo->layout == VK_NULL_HANDLE)
+   if (pInfo->layout == VK_NULL_HANDLE) {
+      WRAPPER_LOG(warn, "CmdPushDescriptorSetWithTemplate2 called with VK_NULL_HANDLE layout");
       return;
+   }
    wrapper_CmdPushDescriptorSetWithTemplateKHR(commandBuffer, pInfo->descriptorUpdateTemplate,
       pInfo->layout, pInfo->set, pInfo->pData);
 }
@@ -4282,9 +4597,21 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
    for (uint32_t i = 0; device->fold_sets && i < createInfoCount; i++)
       fold |= wrapper_fold_layout_folded(device, pCreateInfos[i].layout);
 
-   if ((!wrapper_lowers_inline_shaders(device) && !fold) || !createInfoCount)
-      return device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
-         pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+   bool use_disk_pc = (pipelineCache == VK_NULL_HANDLE &&
+                       device->disk_pipeline_cache != VK_NULL_HANDLE);
+   VkPipelineCache eff_cache = use_disk_pc ? device->disk_pipeline_cache : pipelineCache;
+
+   if ((!wrapper_lowers_inline_shaders(device) && !fold) || !createInfoCount) {
+      if (use_disk_pc)
+         pthread_rwlock_rdlock(&device->disk_pc_lock);
+      VkResult res = device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
+         eff_cache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+      if (use_disk_pc)
+         pthread_rwlock_unlock(&device->disk_pc_lock);
+      if (res == VK_SUCCESS)
+         wrapper_disk_pc_note_pipelines(device, eff_cache, createInfoCount);
+      return res;
+   }
 
    VkComputePipelineCreateInfo *infos = malloc(createInfoCount * sizeof(*infos));
    VkShaderModule *modules = malloc(createInfoCount * sizeof(*modules));
@@ -4311,10 +4638,16 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                                             fold_modules, &fold_module_count);
    }
 
-   if (result == VK_SUCCESS)
+   if (result == VK_SUCCESS) {
+      if (use_disk_pc)
+         pthread_rwlock_rdlock(&device->disk_pc_lock);
       result = device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
-         pipelineCache, createInfoCount, infos, pAllocator, pPipelines);
-   else
+         eff_cache, createInfoCount, infos, pAllocator, pPipelines);
+      if (use_disk_pc)
+         pthread_rwlock_unlock(&device->disk_pc_lock);
+      if (result == VK_SUCCESS)
+         wrapper_disk_pc_note_pipelines(device, eff_cache, createInfoCount);
+   } else
       for (uint32_t i = 0; i < createInfoCount; i++)
          pPipelines[i] = VK_NULL_HANDLE;
 
@@ -4584,27 +4917,42 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
    for (uint32_t i = 0; i < createInfoCount && !stride_emulated; i++)
       stride_emulated = wrapper_stride_wants(device, &driver_infos[i]);
 
+   bool use_disk_pc = (pipelineCache == VK_NULL_HANDLE &&
+                       device->disk_pipeline_cache != VK_NULL_HANDLE);
+   VkPipelineCache eff_cache = use_disk_pc ? device->disk_pipeline_cache : pipelineCache;
+
    if (result != VK_SUCCESS) {
       for (uint32_t i = 0; i < createInfoCount; i++)
          pPipelines[i] = VK_NULL_HANDLE;
    } else if (stride_emulated) {
+      if (use_disk_pc)
+         pthread_rwlock_rdlock(&device->disk_pc_lock);
       for (uint32_t i = 0; i < createInfoCount; i++) {
          VkResult r = wrapper_stride_wants(device, &driver_infos[i])
-            ? wrapper_stride_create(device, pipelineCache, &driver_infos[i], pAllocator,
+            ? wrapper_stride_create(device, eff_cache, &driver_infos[i], pAllocator,
                                     &pPipelines[i])
             : device->dispatch_table.CreateGraphicsPipelines(device->dispatch_handle,
-                 pipelineCache, 1, &driver_infos[i], pAllocator, &pPipelines[i]);
+                 eff_cache, 1, &driver_infos[i], pAllocator, &pPipelines[i]);
          if (r != VK_SUCCESS) {
             pPipelines[i] = VK_NULL_HANDLE;
             if (result == VK_SUCCESS)
                result = r;
          }
       }
+      if (use_disk_pc)
+         pthread_rwlock_unlock(&device->disk_pc_lock);
    } else {
+      if (use_disk_pc)
+         pthread_rwlock_rdlock(&device->disk_pc_lock);
       result = device->dispatch_table.CreateGraphicsPipelines(
-         device->dispatch_handle, pipelineCache, createInfoCount, driver_infos,
+         device->dispatch_handle, eff_cache, createInfoCount, driver_infos,
          pAllocator, pPipelines);
+      if (use_disk_pc)
+         pthread_rwlock_unlock(&device->disk_pc_lock);
    }
+
+   if (result == VK_SUCCESS)
+      wrapper_disk_pc_note_pipelines(device, eff_cache, createInfoCount);
 
    if (div_lowerings) {
       for (uint32_t i = 0; i < createInfoCount; i++) {
@@ -6660,12 +7008,31 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
       vk_free2(&device->vk.alloc, pAllocator, queue);
    }
    if (device->dispatch_handle != VK_NULL_HANDLE) {
+      if (device->disk_pipeline_cache != VK_NULL_HANDLE) {
+         pthread_rwlock_wrlock(&device->disk_pc_lock);
+         wrapper_disk_pc_save_locked(device);
+         device->dispatch_table.DestroyPipelineCache(
+            device->dispatch_handle, device->disk_pipeline_cache, NULL);
+         device->disk_pipeline_cache = VK_NULL_HANDLE;
+         pthread_rwlock_unlock(&device->disk_pc_lock);
+      }
       wrapper_bcn_hq_finish(device);
       wrapper_bcn_cache_report();
       wrapper_bcn_gpu_finish(device);
       device->dispatch_table.DestroyDevice(device->
          dispatch_handle, pAllocator);
    }
+   if (device->disk_pc_lock_init) {
+      pthread_rwlock_destroy(&device->disk_pc_lock);
+      device->disk_pc_lock_init = false;
+   }
+   if (device->pl_dyn_table) {
+      hash_table_u64_foreach(device->pl_dyn_table, e)
+         free(e.data);
+      _mesa_hash_table_u64_destroy(device->pl_dyn_table);
+   }
+   if (device->dsl_dyn_table)
+      _mesa_hash_table_u64_destroy(device->dsl_dyn_table);
    if (device->emulate_push_descriptor) {
       hash_table_u64_foreach(device->push_dsl_table, e)
          free(e.data);

@@ -589,14 +589,12 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          if (is_d3d && !pdevice->base_supported_extensions.KHR_maintenance5) {
             WRAPPER_LOG(info, "Faking VK_KHR_maintenance5 (base driver lacks it)");
             pdevice->vk.supported_extensions.KHR_maintenance5 = true;
-            if (strstr(engine_name, "DXVK"))
-               supported_features->maintenance5 = true;
+            supported_features->maintenance5 = true;
          }
          if (is_d3d && !pdevice->base_supported_extensions.KHR_maintenance6) {
             WRAPPER_LOG(info, "Faking VK_KHR_maintenance6 (base driver lacks it)");
             pdevice->vk.supported_extensions.KHR_maintenance6 = true;
-            if (strstr(engine_name, "DXVK"))
-               supported_features->maintenance6 = true;
+            supported_features->maintenance6 = true;
          }
          if (is_d3d && !pdevice->base_supported_extensions.KHR_load_store_op_none) {
             WRAPPER_LOG(info, "Emulating VK_KHR_load_store_op_none (base EXT=%d)",
@@ -976,7 +974,7 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
             VkPhysicalDeviceMaintenance6Properties *m6 =
                (VkPhysicalDeviceMaintenance6Properties *)prop;
             m6->blockTexelViewCompatibleMultipleLayers = VK_FALSE;
-            m6->maxCombinedImageSamplerDescriptorCount = 1;
+            m6->maxCombinedImageSamplerDescriptorCount = 3;
             m6->fragmentShadingRateClampCombinerInputs = VK_FALSE;
          }
          break;

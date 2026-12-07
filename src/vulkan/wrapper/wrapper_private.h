@@ -135,6 +135,18 @@ struct wrapper_device {
    struct hash_table_u64 *push_pl_table;        /* VkPipelineLayout -> wrapper_push_pl */
    struct hash_table_u64 *push_template_table;  /* VkDescriptorUpdateTemplate -> wrapper_push_template */
 
+   /* Dynamic descriptor counts per layout (for maintenance6 NULL-set slicing) */
+   simple_mtx_t layout_dyn_mutex;
+   struct hash_table_u64 *dsl_dyn_table;        /* VkDescriptorSetLayout -> (uintptr_t)(count + 1) */
+   struct hash_table_u64 *pl_dyn_table;         /* VkPipelineLayout -> struct wrapper_pl_dyn * */
+
+   /* Persistent disk-backed VkPipelineCache (fills gap on Mali drivers lacking implicit disk cache) */
+   pthread_rwlock_t disk_pc_lock;
+   bool disk_pc_lock_init;
+   VkPipelineCache disk_pipeline_cache;
+   uint32_t disk_pc_pending;
+   char disk_pc_path[512];
+
    VkBuffer null_buffer;
    VkDeviceMemory null_buffer_memory;
    VkImage null_image;
@@ -520,5 +532,12 @@ bool wrapper_divisor_draw(struct wrapper_command_buffer *wcb, bool indexed, uint
                           uint32_t first_instance);
 bool wrapper_divisor_begin_indirect(struct wrapper_command_buffer *wcb);
 void wrapper_divisor_end_indirect(struct wrapper_command_buffer *wcb);
+
+struct wrapper_pl_dyn {
+   uint32_t set_count;
+   uint32_t counts[];
+};
+
+const char *wrapper_get_cache_dir(void);
 
 #endif

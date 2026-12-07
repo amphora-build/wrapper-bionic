@@ -602,7 +602,7 @@ bcn_cache_path(struct wrapper_device *device, char *path, size_t size)
    char uuid[33];
    for (int i = 0; i < 16; i++)
       snprintf(uuid + 2 * i, 3, "%02x", u[i]);
-   snprintf(path, size, BCN_CACHE_DIR "/bcn_pipelines_%s_%08x.bin", uuid,
+   snprintf(path, size, "%s/bcn_pipelines_%s_%08x.bin", wrapper_get_cache_dir(), uuid,
             (uint32_t)(sizeof(wrapper_bcn_decode_spv) * 31u + sizeof(wrapper_bcn_encode_spv) * 7u +
                        sizeof(wrapper_astc_encode_spv) * 3u + sizeof(wrapper_astc_hdr_encode_spv) +
                        wrapper_bcn_encode_spv[sizeof(wrapper_bcn_encode_spv) / 8] +
@@ -617,7 +617,7 @@ static pthread_mutex_t bcn_save_lock = PTHREAD_MUTEX_INITIALIZER;
 static void
 bcn_slot_cache_path(struct wrapper_device *device, int slot, char *path, size_t size)
 {
-   char base[256];
+   char base[480];
    bcn_cache_path(device, base, sizeof(base));
    size_t n = strlen(base);
    if (n > 4)
@@ -628,7 +628,7 @@ bcn_slot_cache_path(struct wrapper_device *device, int slot, char *path, size_t 
 static VkPipelineCache
 bcn_slot_cache_load(struct wrapper_device *device, int slot, long *len)
 {
-   char path[272];
+   char path[512];
    bcn_slot_cache_path(device, slot, path, sizeof(path));
    void *data = NULL;
    *len = 0;
@@ -665,11 +665,11 @@ bcn_slot_cache_save(struct wrapper_device *device, int slot, VkPipelineCache cac
    if (device->dispatch_table.GetPipelineCacheData(d, cache, &out, NULL) != VK_SUCCESS || !out ||
        !(data = malloc(out)))
       return;
-   char path[272], tmp[288];
+   char path[512], tmp[544];
    bcn_slot_cache_path(device, slot, path, sizeof(path));
    if (device->dispatch_table.GetPipelineCacheData(d, cache, &out, data) == VK_SUCCESS) {
       pthread_mutex_lock(&bcn_save_lock);
-      mkdir(BCN_CACHE_DIR, 0755);
+      mkdir(wrapper_get_cache_dir(), 0755);
       snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
       FILE *f = fopen(tmp, "wb");
       bool ok = f && fwrite(data, 1, out, f) == out;
@@ -689,7 +689,7 @@ bcn_slot_cache_save(struct wrapper_device *device, int slot, VkPipelineCache cac
 static void
 bcn_split_mask_read(struct wrapper_device *device)
 {
-   char path[272];
+   char path[512];
    bcn_cache_path(device, path, sizeof(path) - 6);
    strcat(path, ".split");
    uint32_t mask[2] = { 0, 0 };
@@ -706,7 +706,7 @@ bcn_split_mask_read(struct wrapper_device *device)
 static void
 bcn_split_mask_add(struct wrapper_device *device, uint32_t slots, uint32_t decode_bad)
 {
-   char path[272];
+   char path[512];
    bcn_cache_path(device, path, sizeof(path) - 6);
    strcat(path, ".split");
    pthread_mutex_lock(&bcn_save_lock);
@@ -714,7 +714,7 @@ bcn_split_mask_add(struct wrapper_device *device, uint32_t slots, uint32_t decod
       __atomic_or_fetch(&device->bcn_split_slots, slots, __ATOMIC_RELAXED),
       __atomic_or_fetch(&device->bcn_split_decode_bad, decode_bad, __ATOMIC_RELAXED),
    };
-   mkdir(BCN_CACHE_DIR, 0755);
+   mkdir(wrapper_get_cache_dir(), 0755);
    FILE *f = fopen(path, "wb");
    if (f) {
       fwrite(mask, sizeof(uint32_t), 2, f);
