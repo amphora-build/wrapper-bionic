@@ -71,7 +71,13 @@ wrapper_effective_api_version(struct wrapper_physical_device *pdevice,
       return base_api_version;
    }
 
-   return requested ? requested : base_api_version;
+   if (requested)
+      return requested;
+
+   if (pdevice->emulate_vulkan13 && base_api_version < VK_API_VERSION_1_3)
+      return VK_API_VERSION_1_3;
+
+   return base_api_version;
 }
 
 static char *
@@ -532,10 +538,9 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          pdevice->vk.supported_extensions.EXT_extended_dynamic_state3 = false;
       }
 
-      /* zink needs VK_EXT_depth_clip_enable for GL_ARB_depth_clamp (GL 3.2).
-       * D3D clients fall back to depth clamp themselves. */
-      if (!strstr(engine_name, "DXVK") && !strstr(engine_name, "vkd3d") &&
-          !pdevice->base_supported_extensions.EXT_depth_clip_enable &&
+      /* zink and DXVK 2.6+ require VK_EXT_depth_clip_enable; emulate it using
+       * depthClampEnable whenever the base driver exposes depthClamp. */
+      if (!pdevice->base_supported_extensions.EXT_depth_clip_enable &&
           pdevice->base_supported_features.depthClamp &&
           debug_get_bool_option("WRAPPER_EMULATE_DEPTH_CLIP_ENABLE", true)) {
          WRAPPER_LOG(info, "Emulating VK_EXT_depth_clip_enable with depthClampEnable");

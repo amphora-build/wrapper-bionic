@@ -8,6 +8,7 @@
 #include "vk_common_entrypoints.h"
 #include "vk_dispatch_table.h"
 #include "vk_extensions.h"
+#include "util/u_debug.h"
 #ifdef HAVE_ADRENOTOOLS
 #include "adrenotools/driver.h"
 #endif
@@ -226,7 +227,11 @@ wrapper_EnumerateInstanceVersion(uint32_t* pApiVersion)
    if (!vulkan_library_init())
       return vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
 
-   return enumerate_instance_version(pApiVersion);
+   VkResult result = enumerate_instance_version(pApiVersion);
+   if (result == VK_SUCCESS && pApiVersion && *pApiVersion < VK_API_VERSION_1_3 &&
+       debug_get_bool_option("WRAPPER_EMULATE_VULKAN_1_3", true))
+      *pApiVersion = VK_API_VERSION_1_3;
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
