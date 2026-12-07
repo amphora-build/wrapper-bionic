@@ -1743,9 +1743,23 @@ if (pdf2 && pdf2->features.f) { \
       char uuid[33];
       for (int i = 0; i < 16; i++)
          snprintf(uuid + 2 * i, 3, "%02x", p->pipelineCacheUUID[i]);
+      uint32_t feat_fp =
+         ((uint32_t)physical_device->emulate_vulkan13 << 0) |
+         ((uint32_t)device->emulate_depth_clip_enable << 1) |
+         ((uint32_t)device->emulate_push_descriptor << 2) |
+         ((uint32_t)device->emulate_vertex_divisor << 3) |
+         ((uint32_t)device->emulate_zero_divisor << 4) |
+         ((uint32_t)device->emulate_dynamic_stride << 5) |
+         ((uint32_t)device->fold_sets << 6) |
+         ((uint32_t)device->emulate_eds << 7) |
+         ((uint32_t)device->emulate_eds2 << 8) |
+         ((uint32_t)(!physical_device->base_supported_extensions.KHR_maintenance5) << 9) |
+         ((uint32_t)(!physical_device->base_supported_extensions.KHR_maintenance6) << 10) |
+         ((uint32_t)(!physical_device->base_supported_extensions.KHR_load_store_op_none) << 11) |
+         (((uint32_t)physical_device->emulate_bcn & 0x7u) << 12);
       snprintf(device->disk_pc_path, sizeof(device->disk_pc_path),
-               "%s/wrapper_vk_pc_%s_%04x_%04x_%08x_v4.bin",
-               wrapper_get_cache_dir(), uuid, p->vendorID, p->deviceID, p->driverVersion);
+               "%s/wrapper_vk_pc_%s_%04x_%04x_%08x_%04x_v5.bin",
+               wrapper_get_cache_dir(), uuid, p->vendorID, p->deviceID, p->driverVersion, feat_fp);
 
       void *initial_data = NULL;
       size_t initial_size = 0;
@@ -4170,6 +4184,91 @@ wrapper_lower_store_op(const struct wrapper_device *device, VkAttachmentStoreOp 
    if (op == VK_ATTACHMENT_STORE_OP_NONE && wrapper_needs_load_store_op_none_lowering(device))
       return VK_ATTACHMENT_STORE_OP_STORE;
    return op;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateRenderPass(VkDevice _device,
+                         const VkRenderPassCreateInfo *pCreateInfo,
+                         const VkAllocationCallbacks *pAllocator,
+                         VkRenderPass *pRenderPass)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   if (wrapper_needs_load_store_op_none_lowering(device) && pCreateInfo->attachmentCount) {
+      bool needs = false;
+      for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+         const VkAttachmentDescription *a = &pCreateInfo->pAttachments[i];
+         if (a->loadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+             a->storeOp == VK_ATTACHMENT_STORE_OP_NONE ||
+             a->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+             a->stencilStoreOp == VK_ATTACHMENT_STORE_OP_NONE) {
+            needs = true;
+            break;
+         }
+      }
+      if (needs) {
+         VkAttachmentDescription *atts = malloc(pCreateInfo->attachmentCount * sizeof(*atts));
+         if (!atts)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         memcpy(atts, pCreateInfo->pAttachments, pCreateInfo->attachmentCount * sizeof(*atts));
+         for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+            atts[i].loadOp = wrapper_lower_load_op(device, atts[i].loadOp);
+            atts[i].storeOp = wrapper_lower_store_op(device, atts[i].storeOp);
+            atts[i].stencilLoadOp = wrapper_lower_load_op(device, atts[i].stencilLoadOp);
+            atts[i].stencilStoreOp = wrapper_lower_store_op(device, atts[i].stencilStoreOp);
+         }
+         VkRenderPassCreateInfo ci = *pCreateInfo;
+         ci.pAttachments = atts;
+         VkResult res = device->dispatch_table.CreateRenderPass(
+            device->dispatch_handle, &ci, pAllocator, pRenderPass);
+         free(atts);
+         return res;
+      }
+   }
+   return device->dispatch_table.CreateRenderPass(
+      device->dispatch_handle, pCreateInfo, pAllocator, pRenderPass);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateRenderPass2(VkDevice _device,
+                          const VkRenderPassCreateInfo2 *pCreateInfo,
+                          const VkAllocationCallbacks *pAllocator,
+                          VkRenderPass *pRenderPass)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   PFN_vkCreateRenderPass2 fn = device->dispatch_table.CreateRenderPass2
+      ? device->dispatch_table.CreateRenderPass2
+      : device->dispatch_table.CreateRenderPass2KHR;
+   if (wrapper_needs_load_store_op_none_lowering(device) && pCreateInfo->attachmentCount) {
+      bool needs = false;
+      for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+         const VkAttachmentDescription2 *a = &pCreateInfo->pAttachments[i];
+         if (a->loadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+             a->storeOp == VK_ATTACHMENT_STORE_OP_NONE ||
+             a->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+             a->stencilStoreOp == VK_ATTACHMENT_STORE_OP_NONE) {
+            needs = true;
+            break;
+         }
+      }
+      if (needs) {
+         VkAttachmentDescription2 *atts = malloc(pCreateInfo->attachmentCount * sizeof(*atts));
+         if (!atts)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         memcpy(atts, pCreateInfo->pAttachments, pCreateInfo->attachmentCount * sizeof(*atts));
+         for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+            atts[i].loadOp = wrapper_lower_load_op(device, atts[i].loadOp);
+            atts[i].storeOp = wrapper_lower_store_op(device, atts[i].storeOp);
+            atts[i].stencilLoadOp = wrapper_lower_load_op(device, atts[i].stencilLoadOp);
+            atts[i].stencilStoreOp = wrapper_lower_store_op(device, atts[i].stencilStoreOp);
+         }
+         VkRenderPassCreateInfo2 ci = *pCreateInfo;
+         ci.pAttachments = atts;
+         VkResult res = fn(device->dispatch_handle, &ci, pAllocator, pRenderPass);
+         free(atts);
+         return res;
+      }
+   }
+   return fn(device->dispatch_handle, pCreateInfo, pAllocator, pRenderPass);
 }
 
 VKAPI_ATTR void VKAPI_CALL

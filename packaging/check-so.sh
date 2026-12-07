@@ -56,4 +56,14 @@ else
     echo "PASS: all LOAD segments >= 16 KB aligned"
 fi
 
+# 5. Strictly limit dynamic exports to Android HAL / Vulkan ICD entrypoints
+LEAKED_SYMS="$(echo "$SYMS" | awk '$7 != "UND" && $7 != "Ndx" && $NF != "" { n=$NF; sub(/@.*/, "", n); if (n != "HMI" && n != "vk_icdGetInstanceProcAddr" && n != "vk_icdNegotiateLoaderICDInterfaceVersion" && n != "_edata" && n != "__bss_start" && n != "_end") print n }')"
+if [ -n "$LEAKED_SYMS" ]; then
+    echo "FAIL: unexpected exported symbols (risk of symbol collision with Turnip/system):" >&2
+    echo "$LEAKED_SYMS" | head -n 20 >&2
+    fail=1
+else
+    echo "PASS: strict symbol isolation (only HAL/ICD symbols exported)"
+fi
+
 exit "$fail"

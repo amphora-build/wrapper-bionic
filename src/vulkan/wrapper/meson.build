@@ -145,6 +145,8 @@ wrapper_deps = [
   dep_android,
 ] + wrapper_extra_deps
 
+wrapper_sym = files('wrapper.sym')
+
 libvulkan_wrapper = shared_library(
   'vulkan_wrapper',
   [wrapper_entrypoints, wrapper_trampolines, wrapper_features, wrapper_files],
@@ -155,6 +157,11 @@ libvulkan_wrapper = shared_library(
   c_args: wrapper_c_args,
   dependencies: [wrapper_deps, vulkan_wsi_deps],
   link_with: libwrapper_astcenc,
+  link_args: [
+    '-Wl,-Bsymbolic',
+    '-Wl,--version-script=' + join_paths(meson.current_source_dir(), 'wrapper.sym'),
+  ],
+  link_depends: wrapper_sym,
   gnu_symbol_visibility: 'hidden',
   install: true,
 )
