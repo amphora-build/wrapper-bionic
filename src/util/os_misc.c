@@ -56,7 +56,13 @@
 #  define LOG_TAG "MESA"
 #  include <unistd.h>
 #  include <log/log.h>
-#  include <cutils/properties.h>
+#  include <sys/system_properties.h>
+#  ifndef PROPERTY_VALUE_MAX
+#    define PROPERTY_VALUE_MAX PROP_VALUE_MAX
+#  endif
+#  ifndef PROPERTY_KEY_MAX
+#    define PROPERTY_KEY_MAX 92
+#  endif
 #elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM
 #  include <unistd.h>
 #elif DETECT_OS_OPENBSD || DETECT_OS_FREEBSD
@@ -185,7 +191,7 @@ os_get_android_option(const char *name)
    for (int i = 0; i < ARRAY_SIZE(prefices); i++) {
       strlcpy(full_key, prefices[i], PROPERTY_KEY_MAX);
       strlcat(full_key, key, PROPERTY_KEY_MAX);
-      len = property_get(full_key, os_android_option_value, NULL);
+      len = __system_property_get(full_key, os_android_option_value);
       if (len > 0)
          return os_android_option_value;
    }

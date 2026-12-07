@@ -20,7 +20,7 @@ echo "$DYN" | grep -E 'NEEDED|SONAME|RUNPATH|RPATH' || true
 # 1. Must export HMI and vk_icdGetInstanceProcAddr
 SYMS="$("$READELF" -W --dyn-syms "$SO")"
 for sym in HMI vk_icdGetInstanceProcAddr; do
-    if ! echo "$SYMS" | awk '$7 != "UND" {print $NF}' | sed 's/@.*//' | grep -qx "$sym"; then
+    if ! echo "$SYMS" | awk -v s="$sym" '$7 != "UND" { n=$NF; sub(/@.*/, "", n); if (n == s) found=1 } END { exit !found }'; then
         echo "FAIL: missing exported symbol: $sym" >&2
         fail=1
     else
