@@ -251,6 +251,30 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
              WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT from pNext chain");
              unlink_vk_struct(create_info, &current, &prev);
              continue;
+          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT:
+             if (pdevice->base_supported_extensions.EXT_map_memory_placed)
+                break;
+             WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceMapMemoryPlacedFeaturesEXT from pNext chain");
+             unlink_vk_struct(create_info, &current, &prev);
+             continue;
+          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR:
+             if (pdevice->base_supported_extensions.KHR_present_id)
+                break;
+             WRAPPER_LOG(info, "Unlinking VkPhysicalDevicePresentIdFeaturesKHR from pNext chain");
+             unlink_vk_struct(create_info, &current, &prev);
+             continue;
+          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR:
+             if (pdevice->base_supported_extensions.KHR_present_wait)
+                break;
+             WRAPPER_LOG(info, "Unlinking VkPhysicalDevicePresentWaitFeaturesKHR from pNext chain");
+             unlink_vk_struct(create_info, &current, &prev);
+             continue;
+          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT:
+             if (pdevice->base_supported_extensions.EXT_swapchain_maintenance1)
+                break;
+             WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT from pNext chain");
+             unlink_vk_struct(create_info, &current, &prev);
+             continue;
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES:
              if (pdevice->base_supported_extensions.KHR_maintenance5)
                 break;
