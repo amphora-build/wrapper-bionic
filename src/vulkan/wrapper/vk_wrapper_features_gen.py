@@ -235,6 +235,33 @@ wrapper_mask_feature_chain(const struct wrapper_physical_device *physical_device
       case ${f.s_type}: {
          ${f.c_type} *s = (void *)ext;
          const char *what = "${f.c_type}";
+         /* Scrub header and tail struct padding left uninitialized by 32-bit
+          * WoW64/thunk struct converters (e.g. Wine make_vulkan stack pool):
+          * some proprietary drivers (AdrenoVK) read up to sizeof(struct) and
+          * fail vkCreateDevice with VK_ERROR_FEATURE_NOT_PRESENT on non-zero
+          * tail padding bytes (notably Vulkan13Features [76,80) and
+          * Vulkan12Features [204,208)). */
+         if (offsetof(${f.c_type}, pNext) > sizeof(VkStructureType)) {
+            memset((uint8_t *)s + sizeof(VkStructureType), 0,
+                   offsetof(${f.c_type}, pNext) - sizeof(VkStructureType));
+         }
+% if f.features:
+         {
+            const size_t tail_off = offsetof(${f.c_type}, ${f.features[-1]}) + sizeof(VkBool32);
+            if (sizeof(${f.c_type}) > tail_off) {
+               uint8_t *tail = (uint8_t *)s + tail_off;
+               const size_t tail_len = sizeof(${f.c_type}) - tail_off;
+               if (WRAPPER_LOG_LEVEL(info)) {
+                  uint32_t sample = 0;
+                  memcpy(&sample, tail, tail_len < sizeof(sample) ? tail_len : sizeof(sample));
+                  if (sample)
+                     WRAPPER_LOG(info, "Scrubbing non-zero tail padding in %s (off=%zu len=%zu val=0x%x)",
+                                 what, tail_off, tail_len, sample);
+               }
+               memset(tail, 0, tail_len);
+            }
+         }
+% endif
 % for flag in f.features:
          MASK(s, ${flag}, ${get_renamed_feature(f.c_type, flag)})
 % endfor
