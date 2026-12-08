@@ -101,8 +101,17 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
       if (wrapper_filter_extensions.extensions[idx])
          continue;
 
-      enable_extensions[(*enable_extension_count)++] =
-         vk_device_extensions[idx].extensionName;
+      /* When placed memory emulation is active, wrapper_MapMemory2KHR /
+       * wrapper_UnmapMemory2KHR lower everything onto v1 MapMemory/UnmapMemory;
+       * never forward VK_KHR_map_memory2 or VK_EXT_map_memory_placed to the
+       * base ICD (some proprietary drivers reject them with pNext chains). */
+      const char *ext_name = vk_device_extensions[idx].extensionName;
+      if (device->physical->vk.supported_features.memoryMapPlaced &&
+          (!strcmp(ext_name, "VK_KHR_map_memory2") ||
+           !strcmp(ext_name, "VK_EXT_map_memory_placed")))
+         continue;
+
+      enable_extensions[(*enable_extension_count)++] = ext_name;
    }
 
    /* The app enabled one of the vertex_attribute_divisor aliases (both are
@@ -140,12 +149,21 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
 }
 
 static inline void
+wrapper_append_ext_unique(uint32_t *count, const char **exts, const char *ext) {
+   for (uint32_t i = 0; i < *count; i++) {
+      if (!strcmp(exts[i], ext))
+         return;
+   }
+   exts[(*count)++] = ext;
+}
+
+static inline void
 wrapper_append_required_extensions(const struct wrapper_device *device,
                                   uint32_t *count,
                                   const char **exts) {
 #define REQUIRED_EXTENSION(name) \
    if (device->physical->vk.supported_extensions.name) { \
-      exts[(*count)++] = "VK_" #name; \
+      wrapper_append_ext_unique(count, exts, "VK_" #name); \
    }
    
    REQUIRED_EXTENSION(KHR_external_fence);
@@ -1598,6 +1616,9 @@ if (pdf2 && pdf2->features.f) { \
    if (WRAPPER_LOG_LEVEL(info)) {
       for (int i = 0; i < wrapper_enable_extension_count; i++) {
          WRAPPER_LOG(info, "Enabling device extension %s", wrapper_enable_extensions[i]);
+      }
+      vk_foreach_struct_const(s, wrapper_create_info.pNext) {
+         WRAPPER_LOG(info, "CreateDevice pNext sType=%u (0x%x)", s->sType, s->sType);
       }
    }
 
