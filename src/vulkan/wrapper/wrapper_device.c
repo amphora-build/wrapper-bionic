@@ -1648,6 +1648,82 @@ if (pdf2 && pdf2->features.f) { \
    wrapper_core13_free_device_create(core13_storage);
 
    if (result != VK_SUCCESS) {
+      if (result == VK_ERROR_FEATURE_NOT_PRESENT &&
+          getenv("WRAPPER_BISECT_PNEXT") && atoi(getenv("WRAPPER_BISECT_PNEXT"))) {
+         if (wrapper_create_info.pEnabledFeatures) {
+            const uint32_t *fwords = (const uint32_t *)wrapper_create_info.pEnabledFeatures;
+            char fbuf[256];
+            int flen = 0;
+            for (int fi = 0; fi < 55; fi++) {
+               if (fwords[fi] && flen < 230)
+                  flen += snprintf(fbuf + flen, sizeof(fbuf) - flen, "%d:%u ", fi, fwords[fi]);
+            }
+            WRAPPER_LOG(error, "BISECT pEnabledFeatures nonzero: %s", fbuf);
+         }
+         /* Probe 1: drop each single pNext struct one at a time */
+         VkBaseOutStructure *prev_node = NULL;
+         VkBaseOutStructure *cur_node = (VkBaseOutStructure *)wrapper_create_info.pNext;
+         while (cur_node) {
+            VkBaseOutStructure *next_node = cur_node->pNext;
+            if (prev_node)
+               prev_node->pNext = next_node;
+            else
+               wrapper_create_info.pNext = next_node;
+
+            VkDevice probe_dev = VK_NULL_HANDLE;
+            VkResult pres = physical_device->dispatch_table.CreateDevice(
+               physical_device->dispatch_handle, &wrapper_create_info,
+               pAllocator, &probe_dev);
+            WRAPPER_LOG(error, "BISECT drop-one sType=%u (0x%x) -> res=%d",
+                        cur_node->sType, cur_node->sType, pres);
+            if (pres == VK_SUCCESS && probe_dev != VK_NULL_HANDLE) {
+               PFN_vkGetDeviceProcAddr gdpa_fn = (PFN_vkGetDeviceProcAddr)
+                  physical_device->instance->dispatch_table.GetInstanceProcAddr(
+                     physical_device->instance->dispatch_handle, "vkGetDeviceProcAddr");
+               PFN_vkDestroyDevice destroy_fn = gdpa_fn ?
+                  (PFN_vkDestroyDevice)gdpa_fn(probe_dev, "vkDestroyDevice") : NULL;
+               if (destroy_fn)
+                  destroy_fn(probe_dev, pAllocator);
+            }
+
+            if (prev_node)
+               prev_node->pNext = cur_node;
+            else
+               wrapper_create_info.pNext = cur_node;
+            prev_node = cur_node;
+            cur_node = next_node;
+         }
+         /* Probe 2: test each single pNext struct alone */
+         cur_node = (VkBaseOutStructure *)wrapper_create_info.pNext;
+         const void *saved_head = wrapper_create_info.pNext;
+         while (cur_node) {
+            VkBaseOutStructure *saved_next = cur_node->pNext;
+            cur_node->pNext = NULL;
+            wrapper_create_info.pNext = cur_node;
+
+            VkDevice probe_dev = VK_NULL_HANDLE;
+            VkResult pres = physical_device->dispatch_table.CreateDevice(
+               physical_device->dispatch_handle, &wrapper_create_info,
+               pAllocator, &probe_dev);
+            const uint32_t *w = (const uint32_t *)((const uint8_t *)cur_node + sizeof(VkBaseOutStructure));
+            WRAPPER_LOG(error, "BISECT solo sType=%u (0x%x) w0=%u -> res=%d",
+                        cur_node->sType, cur_node->sType, w[0], pres);
+            if (pres == VK_SUCCESS && probe_dev != VK_NULL_HANDLE) {
+               PFN_vkGetDeviceProcAddr gdpa_fn = (PFN_vkGetDeviceProcAddr)
+                  physical_device->instance->dispatch_table.GetInstanceProcAddr(
+                     physical_device->instance->dispatch_handle, "vkGetDeviceProcAddr");
+               PFN_vkDestroyDevice destroy_fn = gdpa_fn ?
+                  (PFN_vkDestroyDevice)gdpa_fn(probe_dev, "vkDestroyDevice") : NULL;
+               if (destroy_fn)
+                  destroy_fn(probe_dev, pAllocator);
+            }
+
+            cur_node->pNext = saved_next;
+            cur_node = saved_next;
+         }
+         wrapper_create_info.pNext = saved_head;
+      }
+
       if (wrapper_safe_create_device) {
          WRAPPER_LOG(error, "Driver vkCreateDevice failed (%d) with the feature chain, "
                             "retrying with a NULL pNext chain: every requested "
