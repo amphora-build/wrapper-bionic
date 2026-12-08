@@ -83,6 +83,15 @@ get_wrapper_fence_from_handle(struct wrapper_device *device, VkFence fence) {
    return wf;
 }
 
+static inline void
+wrapper_append_ext_unique(uint32_t *count, const char **exts, const char *ext) {
+   for (uint32_t i = 0; i < *count; i++) {
+      if (!strcmp(exts[i], ext))
+         return;
+   }
+   exts[(*count)++] = ext;
+}
+
 static void
 wrapper_filter_enabled_extensions(const struct wrapper_device *device,
                                   uint32_t *enable_extension_count,
@@ -121,40 +130,31 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
    if (device->vk.enabled_extensions.EXT_vertex_attribute_divisor &&
        !device->vk.enabled_extensions.KHR_vertex_attribute_divisor &&
        device->physical->base_supported_extensions.KHR_vertex_attribute_divisor) {
-      enable_extensions[(*enable_extension_count)++] =
-         "VK_KHR_vertex_attribute_divisor";
+      wrapper_append_ext_unique(enable_extension_count, enable_extensions,
+         "VK_KHR_vertex_attribute_divisor");
    }
 
    if (device->vk.enabled_extensions.KHR_vertex_attribute_divisor &&
        !device->vk.enabled_extensions.EXT_vertex_attribute_divisor &&
        device->physical->base_supported_extensions.EXT_vertex_attribute_divisor) {
-      enable_extensions[(*enable_extension_count)++] =
-         "VK_EXT_vertex_attribute_divisor";
+      wrapper_append_ext_unique(enable_extension_count, enable_extensions,
+         "VK_EXT_vertex_attribute_divisor");
    }
 
    if (device->vk.enabled_extensions.EXT_rasterization_order_attachment_access &&
        !device->vk.enabled_extensions.ARM_rasterization_order_attachment_access &&
        !device->physical->base_supported_extensions.EXT_rasterization_order_attachment_access) {
-      enable_extensions[(*enable_extension_count)++] =
-         "VK_ARM_rasterization_order_attachment_access";
+      wrapper_append_ext_unique(enable_extension_count, enable_extensions,
+         "VK_ARM_rasterization_order_attachment_access");
    }
 
    if (device->vk.enabled_extensions.KHR_load_store_op_none &&
        !device->vk.enabled_extensions.EXT_load_store_op_none &&
        !device->physical->base_supported_extensions.KHR_load_store_op_none &&
        device->physical->base_supported_extensions.EXT_load_store_op_none) {
-      enable_extensions[(*enable_extension_count)++] =
-         "VK_EXT_load_store_op_none";
+      wrapper_append_ext_unique(enable_extension_count, enable_extensions,
+         "VK_EXT_load_store_op_none");
    }
-}
-
-static inline void
-wrapper_append_ext_unique(uint32_t *count, const char **exts, const char *ext) {
-   for (uint32_t i = 0; i < *count; i++) {
-      if (!strcmp(exts[i], ext))
-         return;
-   }
-   exts[(*count)++] = ext;
 }
 
 static inline void
@@ -186,11 +186,11 @@ wrapper_append_required_extensions(const struct wrapper_device *device,
    if (lower_core13 &&
        !device->vk.enabled_extensions.EXT_extended_dynamic_state &&
        device->physical->base_supported_extensions.EXT_extended_dynamic_state)
-      exts[(*count)++] = "VK_EXT_extended_dynamic_state";
+      wrapper_append_ext_unique(count, exts, "VK_EXT_extended_dynamic_state");
    if (lower_core13 &&
        !device->vk.enabled_extensions.EXT_extended_dynamic_state2 &&
        device->physical->base_supported_extensions.EXT_extended_dynamic_state2)
-      exts[(*count)++] = "VK_EXT_extended_dynamic_state2";
+      wrapper_append_ext_unique(count, exts, "VK_EXT_extended_dynamic_state2");
    REQUIRED_EXTENSION(EXT_external_memory_host);
    REQUIRED_EXTENSION(EXT_external_memory_dma_buf);
    REQUIRED_EXTENSION(EXT_image_drm_format_modifier);
@@ -270,26 +270,25 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
              unlink_vk_struct(create_info, &current, &prev);
              continue;
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT:
-             if (pdevice->base_supported_extensions.EXT_map_memory_placed)
+             /* Match wrapper_filter_enabled_extensions: unlink whenever
+              * placed-memory emulation is active or the base ICD lacks it. */
+             if (!pdevice->vk.supported_features.memoryMapPlaced &&
+                 pdevice->base_supported_extensions.EXT_map_memory_placed)
                 break;
              WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceMapMemoryPlacedFeaturesEXT from pNext chain");
              unlink_vk_struct(create_info, &current, &prev);
              continue;
+          /* Present-id, present-wait, and swapchain-maintenance1 are owned by
+           * wrapper_device_extensions and never forwarded to the base ICD. */
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR:
-             if (pdevice->base_supported_extensions.KHR_present_id)
-                break;
              WRAPPER_LOG(info, "Unlinking VkPhysicalDevicePresentIdFeaturesKHR from pNext chain");
              unlink_vk_struct(create_info, &current, &prev);
              continue;
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR:
-             if (pdevice->base_supported_extensions.KHR_present_wait)
-                break;
              WRAPPER_LOG(info, "Unlinking VkPhysicalDevicePresentWaitFeaturesKHR from pNext chain");
              unlink_vk_struct(create_info, &current, &prev);
              continue;
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT:
-             if (pdevice->base_supported_extensions.EXT_swapchain_maintenance1)
-                break;
              WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT from pNext chain");
              unlink_vk_struct(create_info, &current, &prev);
              continue;
@@ -1447,7 +1446,7 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       physical_device->base_supported_extensions.EXT_device_fault;
 
    if (enable_device_fault)
-      wrapper_enable_extensions[wrapper_enable_extension_count++] = "VK_EXT_device_fault";
+      wrapper_append_ext_unique(&wrapper_enable_extension_count, wrapper_enable_extensions, "VK_EXT_device_fault");
 
    /* The BCn decode/encode shaders address their buffers by device address. */
    const bool base12 = physical_device->properties2.properties.apiVersion >= VK_API_VERSION_1_2;
@@ -1648,175 +1647,7 @@ if (pdf2 && pdf2->features.f) { \
    wrapper_core13_free_device_create(core13_storage);
 
    if (result != VK_SUCCESS) {
-      /* Some proprietary Vulkan 1.3 drivers (e.g. Qualcomm AdrenoVK on 32-bit
-       * WoW64) return VK_ERROR_FEATURE_NOT_PRESENT for the aggregate
-       * VkPhysicalDeviceVulkan13Features struct even when all 15 features are
-       * supported. First retry with a zero-padded stack copy; if that still
-       * fails, lower Vulkan13Features losslessly into its individual promoted
-       * feature structs so zero Vulkan 1.3 capabilities are lost. */
-      if (result == VK_ERROR_FEATURE_NOT_PRESENT && base13) {
-         VkBaseOutStructure *v13_prev = NULL;
-         VkBaseOutStructure *v13_node = (VkBaseOutStructure *)wrapper_create_info.pNext;
-         while (v13_node && v13_node->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
-            v13_prev = v13_node;
-            v13_node = v13_node->pNext;
-         }
-         if (v13_node) {
-            const VkPhysicalDeviceVulkan13Features *orig_v13 =
-               (const VkPhysicalDeviceVulkan13Features *)v13_node;
-            VkBaseOutStructure *v13_next = v13_node->pNext;
-
-            /* Attempt A: zero-padded stack copy of Vulkan13Features */
-            VkPhysicalDeviceVulkan13Features clean_v13 = { 0 };
-            clean_v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-            clean_v13.pNext = v13_next;
-            clean_v13.robustImageAccess = orig_v13->robustImageAccess;
-            clean_v13.inlineUniformBlock = orig_v13->inlineUniformBlock;
-            clean_v13.descriptorBindingInlineUniformBlockUpdateAfterBind =
-               orig_v13->descriptorBindingInlineUniformBlockUpdateAfterBind;
-            clean_v13.pipelineCreationCacheControl = orig_v13->pipelineCreationCacheControl;
-            clean_v13.privateData = orig_v13->privateData;
-            clean_v13.shaderDemoteToHelperInvocation = orig_v13->shaderDemoteToHelperInvocation;
-            clean_v13.shaderTerminateInvocation = orig_v13->shaderTerminateInvocation;
-            clean_v13.subgroupSizeControl = orig_v13->subgroupSizeControl;
-            clean_v13.computeFullSubgroups = orig_v13->computeFullSubgroups;
-            clean_v13.synchronization2 = orig_v13->synchronization2;
-            clean_v13.textureCompressionASTC_HDR = orig_v13->textureCompressionASTC_HDR;
-            clean_v13.shaderZeroInitializeWorkgroupMemory = orig_v13->shaderZeroInitializeWorkgroupMemory;
-            clean_v13.dynamicRendering = orig_v13->dynamicRendering;
-            clean_v13.shaderIntegerDotProduct = orig_v13->shaderIntegerDotProduct;
-            clean_v13.maintenance4 = orig_v13->maintenance4;
-
-            if (v13_prev)
-               v13_prev->pNext = (VkBaseOutStructure *)&clean_v13;
-            else
-               wrapper_create_info.pNext = &clean_v13;
-
-            result = physical_device->dispatch_table.CreateDevice(
-               physical_device->dispatch_handle, &wrapper_create_info,
-               pAllocator, &device->dispatch_handle);
-            if (result == VK_SUCCESS) {
-               WRAPPER_LOG(info, "vkCreateDevice succeeded with zero-padded Vulkan13Features copy");
-            } else if (result == VK_ERROR_FEATURE_NOT_PRESENT) {
-               /* Attempt B: unlink aggregate Vulkan13Features and splice individual
-                * promoted Vulkan 1.3 feature structs (+ extensions when supported). */
-               VkPhysicalDeviceImageRobustnessFeatures f_rob = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES,
-                  .robustImageAccess = clean_v13.robustImageAccess,
-               };
-               VkPhysicalDeviceInlineUniformBlockFeatures f_iub = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES,
-                  .inlineUniformBlock = clean_v13.inlineUniformBlock,
-                  .descriptorBindingInlineUniformBlockUpdateAfterBind =
-                     clean_v13.descriptorBindingInlineUniformBlockUpdateAfterBind,
-               };
-               VkPhysicalDevicePipelineCreationCacheControlFeatures f_pccc = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES,
-                  .pipelineCreationCacheControl = clean_v13.pipelineCreationCacheControl,
-               };
-               VkPhysicalDevicePrivateDataFeatures f_pd = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES,
-                  .privateData = clean_v13.privateData,
-               };
-               VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures f_demote = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES,
-                  .shaderDemoteToHelperInvocation = clean_v13.shaderDemoteToHelperInvocation,
-               };
-               VkPhysicalDeviceShaderTerminateInvocationFeatures f_term = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES,
-                  .shaderTerminateInvocation = clean_v13.shaderTerminateInvocation,
-               };
-               VkPhysicalDeviceSubgroupSizeControlFeatures f_ssc = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
-                  .subgroupSizeControl = clean_v13.subgroupSizeControl,
-                  .computeFullSubgroups = clean_v13.computeFullSubgroups,
-               };
-               VkPhysicalDeviceSynchronization2Features f_sync2 = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
-                  .synchronization2 = clean_v13.synchronization2,
-               };
-               VkPhysicalDeviceTextureCompressionASTCHDRFeatures f_astc = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES,
-                  .textureCompressionASTC_HDR = clean_v13.textureCompressionASTC_HDR,
-               };
-               VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures f_zmem = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES,
-                  .shaderZeroInitializeWorkgroupMemory = clean_v13.shaderZeroInitializeWorkgroupMemory,
-               };
-               VkPhysicalDeviceDynamicRenderingFeatures f_dr = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
-                  .dynamicRendering = clean_v13.dynamicRendering,
-               };
-               VkPhysicalDeviceShaderIntegerDotProductFeatures f_dot = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
-                  .shaderIntegerDotProduct = clean_v13.shaderIntegerDotProduct,
-               };
-               VkPhysicalDeviceMaintenance4Features f_m4 = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES,
-                  .maintenance4 = clean_v13.maintenance4,
-               };
-
-               VkBaseOutStructure *chain_head = v13_next;
-#define SPLICE_V13(cond, st, ext_flag, ext_name) do { \
-   if ((cond) && !vk_find_struct_const(wrapper_create_info.pNext, st.sType)) { \
-      st.pNext = chain_head; \
-      chain_head = (VkBaseOutStructure *)&st; \
-      if (physical_device->base_supported_extensions.ext_flag) \
-         wrapper_append_ext_unique(&wrapper_enable_extension_count, wrapper_enable_extensions, ext_name); \
-   } \
-} while (0)
-               /* Temporarily unlink v13 so vk_find_struct_const won't loop back */
-               if (v13_prev)
-                  v13_prev->pNext = v13_next;
-               else
-                  wrapper_create_info.pNext = v13_next;
-
-               SPLICE_V13(clean_v13.robustImageAccess, f_rob, EXT_image_robustness, "VK_EXT_image_robustness");
-               SPLICE_V13(clean_v13.inlineUniformBlock || clean_v13.descriptorBindingInlineUniformBlockUpdateAfterBind,
-                          f_iub, EXT_inline_uniform_block, "VK_EXT_inline_uniform_block");
-               SPLICE_V13(clean_v13.pipelineCreationCacheControl, f_pccc,
-                          EXT_pipeline_creation_cache_control, "VK_EXT_pipeline_creation_cache_control");
-               SPLICE_V13(clean_v13.privateData, f_pd, EXT_private_data, "VK_EXT_private_data");
-               SPLICE_V13(clean_v13.shaderDemoteToHelperInvocation, f_demote,
-                          EXT_shader_demote_to_helper_invocation, "VK_EXT_shader_demote_to_helper_invocation");
-               SPLICE_V13(clean_v13.shaderTerminateInvocation, f_term,
-                          KHR_shader_terminate_invocation, "VK_KHR_shader_terminate_invocation");
-               SPLICE_V13(clean_v13.subgroupSizeControl || clean_v13.computeFullSubgroups,
-                          f_ssc, EXT_subgroup_size_control, "VK_EXT_subgroup_size_control");
-               SPLICE_V13(clean_v13.synchronization2, f_sync2, KHR_synchronization2, "VK_KHR_synchronization2");
-               SPLICE_V13(clean_v13.textureCompressionASTC_HDR, f_astc,
-                          EXT_texture_compression_astc_hdr, "VK_EXT_texture_compression_astc_hdr");
-               SPLICE_V13(clean_v13.shaderZeroInitializeWorkgroupMemory, f_zmem,
-                          KHR_zero_initialize_workgroup_memory, "VK_KHR_zero_initialize_workgroup_memory");
-               SPLICE_V13(clean_v13.dynamicRendering, f_dr, KHR_dynamic_rendering, "VK_KHR_dynamic_rendering");
-               SPLICE_V13(clean_v13.shaderIntegerDotProduct, f_dot,
-                          KHR_shader_integer_dot_product, "VK_KHR_shader_integer_dot_product");
-               SPLICE_V13(clean_v13.maintenance4, f_m4, KHR_maintenance4, "VK_KHR_maintenance4");
-#undef SPLICE_V13
-
-               if (v13_prev)
-                  v13_prev->pNext = chain_head;
-               else
-                  wrapper_create_info.pNext = chain_head;
-               wrapper_create_info.enabledExtensionCount = wrapper_enable_extension_count;
-
-               result = physical_device->dispatch_table.CreateDevice(
-                  physical_device->dispatch_handle, &wrapper_create_info,
-                  pAllocator, &device->dispatch_handle);
-               if (result == VK_SUCCESS) {
-                  WRAPPER_LOG(info, "vkCreateDevice succeeded after lowering Vulkan13Features to individual feature structs");
-               }
-            }
-
-            /* Restore caller's pNext chain so no stack pointers linger */
-            if (v13_prev)
-               v13_prev->pNext = v13_node;
-            else
-               wrapper_create_info.pNext = v13_node;
-         }
-      }
-
-      if (result != VK_SUCCESS && wrapper_safe_create_device) {
+      if (wrapper_safe_create_device) {
          WRAPPER_LOG(error, "Driver vkCreateDevice failed (%d) with the feature chain, "
                             "retrying with a NULL pNext chain: every requested "
                             "extension feature is dropped", result);
