@@ -1718,6 +1718,34 @@ if (pdf2 && pdf2->features.f) { \
                   destroy_fn(probe_dev, pAllocator);
             }
 
+            if (cur_node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES && pres != VK_SUCCESS) {
+               uint32_t *w13 = (uint32_t *)((uint8_t *)cur_node + sizeof(VkBaseOutStructure));
+               WRAPPER_LOG(error, "BISECT v13 words: "
+                  "0:%x 1:%x 2:%x 3:%x 4:%x 5:%x 6:%x 7:%x 8:%x 9:%x 10:%x 11:%x 12:%x 13:%x 14:%x",
+                  w13[0], w13[1], w13[2], w13[3], w13[4], w13[5], w13[6], w13[7],
+                  w13[8], w13[9], w13[10], w13[11], w13[12], w13[13], w13[14]);
+               for (int bi = 0; bi < 15; bi++) {
+                  if (!w13[bi]) continue;
+                  uint32_t saved_w = w13[bi];
+                  w13[bi] = 0;
+                  VkDevice pdev2 = VK_NULL_HANDLE;
+                  VkResult pres2 = physical_device->dispatch_table.CreateDevice(
+                     physical_device->dispatch_handle, &wrapper_create_info,
+                     pAllocator, &pdev2);
+                  WRAPPER_LOG(error, "BISECT v13 clear w[%d] (was 0x%x) -> res=%d", bi, saved_w, pres2);
+                  if (pres2 == VK_SUCCESS && pdev2 != VK_NULL_HANDLE) {
+                     PFN_vkGetDeviceProcAddr gdpa_fn = (PFN_vkGetDeviceProcAddr)
+                        physical_device->instance->dispatch_table.GetInstanceProcAddr(
+                           physical_device->instance->dispatch_handle, "vkGetDeviceProcAddr");
+                     PFN_vkDestroyDevice destroy_fn = gdpa_fn ?
+                        (PFN_vkDestroyDevice)gdpa_fn(pdev2, "vkDestroyDevice") : NULL;
+                     if (destroy_fn)
+                        destroy_fn(pdev2, pAllocator);
+                  }
+                  w13[bi] = saved_w;
+               }
+            }
+
             cur_node->pNext = saved_next;
             cur_node = saved_next;
          }
