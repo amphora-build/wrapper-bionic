@@ -46,11 +46,17 @@ else
     echo "PASS: zero forbidden DT_NEEDED"
 fi
 
-# 4. 16 KB LOAD segment alignment (Android 15/16)
-BAD_ALIGN="$("$READELF" -W -l "$SO" | awk '$1 == "LOAD" {a=$NF; gsub(/^0x/,"",a); if (strtonum("0x" a) < 16384) print $0}')"
+# 4. 16 KB LOAD segment alignment (Android 15/16) — POSIX/mawk compatible (no GNU strtonum)
+BAD_ALIGN=""
+while IFS= read -r line; do
+    align="${line%% *}"
+    if [ -n "$align" ] && (( align < 16384 )); then
+        BAD_ALIGN+="${line#* }"$'\n'
+    fi
+done < <("$READELF" -W -l "$SO" | awk '$1 == "LOAD" {print $NF, $0}')
 if [ -n "$BAD_ALIGN" ]; then
     echo "FAIL: LOAD segment alignment < 16384:" >&2
-    echo "$BAD_ALIGN" >&2
+    printf '%s' "$BAD_ALIGN" >&2
     fail=1
 else
     echo "PASS: all LOAD segments >= 16 KB aligned"
