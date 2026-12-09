@@ -162,7 +162,8 @@ wrapper_append_required_extensions(const struct wrapper_device *device,
                                   uint32_t *count,
                                   const char **exts) {
 #define REQUIRED_EXTENSION(name) \
-   if (device->physical->vk.supported_extensions.name) { \
+   if (device->physical->vk.supported_extensions.name && \
+       device->physical->base_supported_extensions.name) { \
       wrapper_append_ext_unique(count, exts, "VK_" #name); \
    }
    
@@ -228,6 +229,10 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
 
    while (current != NULL) {
       switch(current->sType) {
+          case VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO:
+             /* Loader-layer routing data is not a physical driver feature. */
+             unlink_vk_struct(create_info, &current, &prev);
+             continue;
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT: {
              VkPhysicalDeviceTransformFeedbackFeaturesEXT *transform_features =
                 (VkPhysicalDeviceTransformFeedbackFeaturesEXT *)current;
@@ -1684,6 +1689,17 @@ if (pdf2 && pdf2->features.f) { \
       physical_device->instance->dispatch_handle, "vkGetDeviceProcAddr");
    vk_device_dispatch_table_load(&device->dispatch_table, gdpa,
                                  device->dispatch_handle);
+
+   /* Android's loader can return non-NULL core 1.3 trampolines even when the
+    * base ICD lacks maintenance4. Force the existing memory-query fallbacks
+    * whenever the base driver did not advertise maintenance4. */
+   if (!physical_device->base_supported_features.maintenance4) {
+      device->dispatch_table.GetDeviceBufferMemoryRequirements = NULL;
+      device->dispatch_table.GetDeviceImageMemoryRequirements = NULL;
+      device->dispatch_table.GetDeviceImageSparseMemoryRequirements = NULL;
+      WRAPPER_LOG(info, "Using maintenance4 memory-query fallbacks: base feature unavailable");
+   }
+
    if (physical_device->emulate_vulkan13)
       wrapper_lower_missing_commands(device);
 
@@ -2381,8 +2397,9 @@ wrapper_CreateImage(VkDevice _device,
    if (is_emulated_bcn(device->physical, pCreateInfo->format)) {
       wrapper_bcn_gpu_storage_check(device, pCreateInfo->format);
       create_info.format = get_format_for_bcn(pCreateInfo->format);
-      if (create_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
-         create_info.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      /* Typeless BC textures need both UNORM and SRGB views. Their backing
+       * formats remain a compatible pair after decoding or ASTC transcoding,
+       * so retain MUTABLE_FORMAT along with the translated view format list. */
 
       if (wrapper_diag_on())
          wrapper_diag_append(
@@ -6180,11 +6197,9 @@ wrapper_bcn_block_bytes(VkFormat format)
 
 /* Mapped host-visible staging buffer for one upload; NULL on failure. */
 static struct wrapper_buffer *
-wrapper_bcn_staging_create(struct wrapper_device *device, VkDeviceSize upload_size,
-                           bool *needs_flush)
+wrapper_bcn_staging_create(struct wrapper_device *device, VkDeviceSize upload_size)
 {
    VkResult res;
-   *needs_flush = false;
    struct wrapper_buffer *staging_wb = vk_object_zalloc(&device->vk,
       &device->vk.alloc, sizeof(struct wrapper_buffer), VK_OBJECT_TYPE_BUFFER);
    if (!staging_wb)
@@ -6228,7 +6243,6 @@ wrapper_bcn_staging_create(struct wrapper_device *device, VkDeviceSize upload_si
          if ((mr.memoryTypeBits & (1u << i)) &&
              (props->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
             mem_type = i;
-            *needs_flush = true;
             break;
          }
       }
@@ -6288,12 +6302,35 @@ wrapper_bcn_staging_create(struct wrapper_device *device, VkDeviceSize upload_si
 
 /* Copy a tightly packed staging upload into the image; freed with the command
  * buffer. */
-static void
+static bool
 wrapper_bcn_staging_submit(struct wrapper_command_buffer *wcb,
                            struct wrapper_device *device,
                            struct wrapper_buffer *staging_wb, VkImage dstImage,
                            VkImageLayout dstLayout, VkBufferImageCopy copy_region)
 {
+   staging_wb->wcb = wcb;
+   staging_wb->device = device;
+   list_addtail(&staging_wb->link, &wcb->bcn_transients);
+
+   /* Flushing is harmless for coherent memory and required otherwise. Mapping
+    * and flushing the whole allocation also covers nonCoherentAtomSize padding. */
+   VkResult res = VK_SUCCESS;
+   if (device->dispatch_table.FlushMappedMemoryRanges) {
+      VkMappedMemoryRange range = {
+         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+         .memory = staging_wb->memory,
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      };
+      res = device->dispatch_table.FlushMappedMemoryRanges(device->dispatch_handle, 1, &range);
+   }
+   device->dispatch_table.UnmapMemory(device->dispatch_handle, staging_wb->memory);
+   staging_wb->mapped_address = NULL;
+   if (res != VK_SUCCESS) {
+      WRAPPER_LOG(error, "Failed to flush staging buffer memory, res %d", res);
+      return false;
+   }
+
    copy_region.bufferOffset = 0;
    copy_region.bufferRowLength = 0;
    copy_region.bufferImageHeight = 0;
@@ -6301,9 +6338,7 @@ wrapper_bcn_staging_submit(struct wrapper_command_buffer *wcb,
    device->dispatch_table.CmdCopyBufferToImage(wcb->dispatch_handle,
       staging_wb->dispatch_handle, dstImage, dstLayout, 1, &copy_region);
 
-   staging_wb->wcb = wcb;
-   staging_wb->device = device;
-   list_addtail(&staging_wb->link, &wcb->bcn_transients);
+   return true;
 }
 
 static void
@@ -6342,9 +6377,8 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
       VkDeviceSize slice_size = bcn_upload_size(format, w, h);
       VkDeviceSize upload_size = slice_size * slices;
 
-      bool needs_flush = false;
       struct wrapper_buffer *staging_wb =
-         wrapper_bcn_staging_create(device, upload_size, &needs_flush);
+         wrapper_bcn_staging_create(device, upload_size);
       if (!staging_wb) {
          wrapper_buffer_cpu_unmap_locked(device, wb, temp_mapped);
          simple_mtx_unlock(&device->resource_mutex);
@@ -6361,16 +6395,6 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
             (char *)staging_wb->mapped_address + s * slice_size, w, h, src_w, format,
             (int)(offset + s * src_slice));
       __atomic_sub_fetch(&wrapper_bcn_fg_busy, 1, __ATOMIC_RELAXED);
-
-      if (needs_flush && device->dispatch_table.FlushMappedMemoryRanges) {
-         VkMappedMemoryRange range = {
-            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-            .memory = staging_wb->memory,
-            .offset = 0,
-            .size = VK_WHOLE_SIZE,
-         };
-         device->dispatch_table.FlushMappedMemoryRanges(device->dispatch_handle, 1, &range);
-      }
 
       /* Texture-path diagnostic (part of WRAPPER_DIAG=1): for each BCn CPU upload,
        * record the real parameters (source stride, target format, image tiling/
@@ -6413,8 +6437,9 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
          }
       }
 
-      wrapper_bcn_staging_submit(wcb, device, staging_wb, dstImage, dstLayout,
-                                 copy_region);
+      if (!wrapper_bcn_staging_submit(wcb, device, staging_wb, dstImage, dstLayout,
+                                      copy_region))
+         break;
    }
 
    wrapper_buffer_cpu_unmap_locked(device, wb, temp_mapped);

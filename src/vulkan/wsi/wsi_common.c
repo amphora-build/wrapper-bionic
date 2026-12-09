@@ -1664,7 +1664,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          }
 #endif
 
-         if (!has_signal_dma_buf) {
+         if (!has_signal_dma_buf && !wsi->use_fence_for_implicit_present) {
             /* If we don't have dma-buf signaling, signal the memory object by
             * chaining wsi_memory_signal_submit_info into VkSubmitInfo.
             */
@@ -1699,9 +1699,14 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (wsi->sw || wsi->forcesync)
-	      wsi->WaitForFences(device, 1, &swapchain->fences[image_index],
-				 true, ~0ull);
+      /* A non-Mesa ICD cannot consume the private memory-signal struct.
+       * Complete the fallback submit before handing its image to WSI. */
+      if (wsi->sw || wsi->forcesync ||
+          (wsi->use_fence_for_implicit_present && !explicit_sync && !has_signal_dma_buf)) {
+         result = wsi->WaitForFences(device, 1, &fence, true, UINT64_MAX);
+         if (result != VK_SUCCESS)
+            goto fail_present;
+      }
 
       const VkPresentRegionKHR *region = NULL;
       if (regions && regions->pRegions)
@@ -1954,7 +1959,10 @@ wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
 
    VkMemoryRequirements reqs;
    wsi->GetBufferMemoryRequirements(chain->device, image->blit.buffer, &reqs);
-   assert(reqs.size <= info->linear_size);
+   /* The driver may require padding beyond the linear pixel data. Use the
+    * actual buffer requirements for both device memory and imported SHM,
+    * without changing the image stride or the copy extent. */
+   const VkDeviceSize allocation_size = MAX2(reqs.size, info->linear_size);
 
    struct wsi_memory_allocate_info memory_wsi_info = {
       .sType = VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA,
@@ -1971,14 +1979,14 @@ wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
    VkMemoryAllocateInfo buf_mem_info = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &buf_mem_dedicated_info,
-      .allocationSize = info->linear_size,
+      .allocationSize = allocation_size,
       .memoryTypeIndex =
          info->select_blit_dst_memory_type(wsi, reqs.memoryTypeBits),
    };
 
    void *sw_host_ptr = NULL;
    if (info->alloc_shm)
-      sw_host_ptr = info->alloc_shm(image, info->linear_size);
+      sw_host_ptr = info->alloc_shm(image, allocation_size);
 
    VkExportMemoryAllocateInfo memory_export_info;
    VkImportMemoryHostPointerInfoEXT host_ptr_info;
@@ -2029,7 +2037,7 @@ wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
       return result;
 
    image->num_planes = 1;
-   image->sizes[0] = info->linear_size;
+   image->sizes[0] = allocation_size;
    image->row_pitches[0] = info->linear_stride;
    image->offsets[0] = 0;
 

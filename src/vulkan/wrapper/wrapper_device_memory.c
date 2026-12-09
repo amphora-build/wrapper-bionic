@@ -586,6 +586,15 @@ wrapper_AllocateMemory(VkDevice _device,
    VkResult result;
    VkMemoryAllocateInfo coherent_allocate_info;
 
+   if (pAllocateInfo->memoryTypeIndex >=
+       device->physical->memory_properties.memoryTypeCount) {
+      *pMemory = VK_NULL_HANDLE;
+      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Invalid memory type index %u (count %u)",
+                       pAllocateInfo->memoryTypeIndex,
+                       device->physical->memory_properties.memoryTypeCount);
+   }
+
    if (device->physical->coherent_memory_type[pAllocateInfo->memoryTypeIndex] !=
        pAllocateInfo->memoryTypeIndex) {
       coherent_allocate_info = *pAllocateInfo;

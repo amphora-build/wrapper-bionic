@@ -418,7 +418,12 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          wrapper_core13_wanted(pdevice, instance->vk.app_info.engine_name);
       if (pdevice->emulate_vulkan13)
          wrapper_core13_init_physical_device(pdevice);
-      pdevice->fold_sets = pdevice->emulate_vulkan13 &&
+      /* Native Vulkan 1.3+ Mali drivers can also expose maxBoundDescriptorSets < 8
+       * (typically 7) while vkd3d-proton needs 8; descriptor folding does not
+       * depend on Vulkan 1.3 emulation. */
+      const bool mali_native_fold =
+         pdevice->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY;
+      pdevice->fold_sets = (pdevice->emulate_vulkan13 || mali_native_fold) &&
          instance->vk.app_info.engine_name &&
          strstr(instance->vk.app_info.engine_name, "vkd3d") &&
          pdevice->properties2.properties.limits.maxBoundDescriptorSets < 8 &&
@@ -466,6 +471,7 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       /* HACK: Specific prop drivers workarounds for Adreno and Mali GPUs */
       
       if (pdevice->driver_properties.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY) {
+         pdevice->wsi_device.use_fence_for_implicit_present = true;
          if (strstr(engine_name, "DXVK")) {
             WRAPPER_LOG(info, "Disabling VK_EXT_line_rasterization");
             pdevice->vk.supported_extensions.EXT_line_rasterization = false;	
@@ -1026,6 +1032,9 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES:
       {
+         /* Keep Mali's native subgroup capabilities so vkd3d can expose WaveOps / SM 6.0+. */
+         if (pdevice->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY)
+            break;
          VkPhysicalDeviceVulkan11Properties *vk11_prop =
               (VkPhysicalDeviceVulkan11Properties *)prop;
          vk11_prop->subgroupSupportedOperations = 0;
@@ -1092,6 +1101,9 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES:
       {
+         /* Match Vulkan 1.1 aggregate query: preserve native Mali subgroup capabilities. */
+         if (pdevice->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY)
+            break;
          VkPhysicalDeviceSubgroupProperties *subgroup_prop =
               (VkPhysicalDeviceSubgroupProperties *)prop;
          subgroup_prop->supportedOperations = 0;
