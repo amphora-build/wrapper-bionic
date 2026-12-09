@@ -1186,7 +1186,7 @@ decompress_bcn_format(void *srcBuffer,
    static int wrapper_mark_bcn =  -1;
    static int wrapper_no_bcn_thread = -1;
    static int wrapper_use_bcn_cache = -1;
-   static char *wrapper_cache_path = NULL;
+   static const char *wrapper_cache_path = NULL;
 
    if (wrapper_mark_bcn == -1)
       wrapper_mark_bcn = getenv("WRAPPER_MARK_BCN") && atoi(getenv("WRAPPER_MARK_BCN"));
