@@ -1399,6 +1399,7 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    device->shader_code_table = _mesa_hash_table_u64_create(NULL);
    device->buffer_table = _mesa_hash_table_u64_create(NULL);
    device->device_only_memory = _mesa_hash_table_u64_create(NULL);
+   device->mapped_memory_table = _mesa_hash_table_u64_create(NULL);
    device->fence_table = _mesa_hash_table_u64_create(NULL);
    device->dsl_dyn_table = _mesa_hash_table_u64_create(NULL);
    device->pl_dyn_table = _mesa_hash_table_u64_create(NULL);
@@ -1741,9 +1742,12 @@ if (pdf2 && pdf2->features.f) { \
       return vk_error(physical_device, result);
    }
 
-   if (!physical_device->vk.supported_features.memoryMapPlaced) {
+   if (!physical_device->vk.supported_features.memoryMapPlaced &&
+       !physical_device->emulate_bcn) {
       device->vk.dispatch_table.AllocateMemory =
          wrapper_device_trampolines.AllocateMemory;
+      device->vk.dispatch_table.MapMemory =
+         wrapper_device_trampolines.MapMemory;
       device->vk.dispatch_table.MapMemory2 =
          wrapper_device_trampolines.MapMemory2;
       device->vk.dispatch_table.UnmapMemory =
@@ -1975,7 +1979,7 @@ wrapper_get_cache_dir(void)
    d = getenv("TMPDIR");
    if (d && d[0])
       return d;
-   return "/data/data/app.gamenative/files/imagefs/usr/cache";
+   return "/data/local/tmp";
 }
 
 static void
@@ -6131,14 +6135,11 @@ wrapper_bcn_note_dropped(struct wrapper_device *device, struct wrapper_buffer *w
       return;
 
    simple_mtx_lock(&device->resource_mutex);
-   bool was_mapped = wb->is_mapped;
-   if (!was_mapped) {
-      if (device->dispatch_table.MapMemory(device->dispatch_handle, wb->memory,
-            wb->offset, wb->size, 0, &wb->mapped_address) != VK_SUCCESS) {
-         simple_mtx_unlock(&device->resource_mutex);
-         return;
-      }
-      wb->is_mapped = 1;
+   bool temp_mapped = false;
+   void *src_ptr = wrapper_buffer_cpu_map_locked(device, wb, &temp_mapped);
+   if (!src_ptr) {
+      simple_mtx_unlock(&device->resource_mutex);
+      return;
    }
 
    for (uint32_t i = 0; i < regionCount; i++) {
@@ -6146,15 +6147,12 @@ wrapper_bcn_note_dropped(struct wrapper_device *device, struct wrapper_buffer *w
       if (r->imageSubresource.mipLevel >= mip_drop)
          continue;
       int w = r->imageExtent.width;
-      bcn_cache_note_source(wb->mapped_address, w, r->imageExtent.height,
+      bcn_cache_note_source(src_ptr, w, r->imageExtent.height,
          r->bufferRowLength ? (int)r->bufferRowLength : w, format,
          (int)r->bufferOffset);
    }
 
-   if (!was_mapped) {
-      device->dispatch_table.UnmapMemory(device->dispatch_handle, wb->memory);
-      wb->is_mapped = 0;
-   }
+   wrapper_buffer_cpu_unmap_locked(device, wb, temp_mapped);
    simple_mtx_unlock(&device->resource_mutex);
 }
 
@@ -6182,11 +6180,15 @@ wrapper_bcn_block_bytes(VkFormat format)
 
 /* Mapped host-visible staging buffer for one upload; NULL on failure. */
 static struct wrapper_buffer *
-wrapper_bcn_staging_create(struct wrapper_device *device, VkDeviceSize upload_size)
+wrapper_bcn_staging_create(struct wrapper_device *device, VkDeviceSize upload_size,
+                           bool *needs_flush)
 {
    VkResult res;
+   *needs_flush = false;
    struct wrapper_buffer *staging_wb = vk_object_zalloc(&device->vk,
       &device->vk.alloc, sizeof(struct wrapper_buffer), VK_OBJECT_TYPE_BUFFER);
+   if (!staging_wb)
+      return NULL;
 
    VkBufferCreateInfo buffer_create_info = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -6201,14 +6203,49 @@ wrapper_bcn_staging_create(struct wrapper_device *device, VkDeviceSize upload_si
 
    if (res != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed to create staging buffer, res %d", res);
+      vk_object_free(&device->vk, &device->vk.alloc, staging_wb);
+      return NULL;
+   }
+
+   VkMemoryRequirements mr;
+   device->dispatch_table.GetBufferMemoryRequirements(device->dispatch_handle,
+      staging_wb->dispatch_handle, &mr);
+
+   const VkPhysicalDeviceMemoryProperties *props =
+      &device->physical->memory_properties;
+   uint32_t mem_type = UINT32_MAX;
+   const VkMemoryPropertyFlags coherent_flags =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+      if ((mr.memoryTypeBits & (1u << i)) &&
+          (props->memoryTypes[i].propertyFlags & coherent_flags) == coherent_flags) {
+         mem_type = i;
+         break;
+      }
+   }
+   if (mem_type == UINT32_MAX) {
+      for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+         if ((mr.memoryTypeBits & (1u << i)) &&
+             (props->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            mem_type = i;
+            *needs_flush = true;
+            break;
+         }
+      }
+   }
+   if (mem_type == UINT32_MAX) {
+      WRAPPER_LOG(error, "No host-visible memory type for staging buffer (bits=0x%x)",
+                  mr.memoryTypeBits);
+      device->dispatch_table.DestroyBuffer(device->dispatch_handle,
+         staging_wb->dispatch_handle, NULL);
+      vk_object_free(&device->vk, &device->vk.alloc, staging_wb);
       return NULL;
    }
 
    VkMemoryAllocateInfo allocate_info = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .allocationSize = upload_size,
-      .memoryTypeIndex = wrapper_select_device_memory_type(device,
-         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+      .allocationSize = mr.size,
+      .memoryTypeIndex = mem_type,
    };
 
    res = device->dispatch_table.AllocateMemory(device->dispatch_handle,
@@ -6216,6 +6253,9 @@ wrapper_bcn_staging_create(struct wrapper_device *device, VkDeviceSize upload_si
 
    if (res != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed to allocate staging buffer memory, res %d", res);
+      device->dispatch_table.DestroyBuffer(device->dispatch_handle,
+         staging_wb->dispatch_handle, NULL);
+      vk_object_free(&device->vk, &device->vk.alloc, staging_wb);
       return NULL;
    }
 
@@ -6224,14 +6264,22 @@ wrapper_bcn_staging_create(struct wrapper_device *device, VkDeviceSize upload_si
 
    if (res != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed to bind staging buffer memory, res %d", res);
+      device->dispatch_table.FreeMemory(device->dispatch_handle, staging_wb->memory, NULL);
+      device->dispatch_table.DestroyBuffer(device->dispatch_handle,
+         staging_wb->dispatch_handle, NULL);
+      vk_object_free(&device->vk, &device->vk.alloc, staging_wb);
       return NULL;
    }
 
    res = device->dispatch_table.MapMemory(device->dispatch_handle,
-      staging_wb->memory, 0, upload_size, 0, &staging_wb->mapped_address);
+      staging_wb->memory, 0, VK_WHOLE_SIZE, 0, &staging_wb->mapped_address);
 
    if (res != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed to map staging buffer memory, res %d", res);
+      device->dispatch_table.FreeMemory(device->dispatch_handle, staging_wb->memory, NULL);
+      device->dispatch_table.DestroyBuffer(device->dispatch_handle,
+         staging_wb->dispatch_handle, NULL);
+      vk_object_free(&device->vk, &device->vk.alloc, staging_wb);
       return NULL;
    }
 
@@ -6268,8 +6316,6 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
                     uint32_t regionCount,
                     const VkBufferImageCopy *pRegions)
 {
-   VkResult res;
-
    if (wb->device_only) {
       static bool logged;
       if (!logged)
@@ -6280,17 +6326,11 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
 
    simple_mtx_lock(&device->resource_mutex);
 
-   if (!wb->is_mapped) {
-      res = device->dispatch_table.MapMemory(device->dispatch_handle,
-         wb->memory, wb->offset, wb->size, 0, &wb->mapped_address);
-
-      if (res != VK_SUCCESS) {
-         WRAPPER_LOG(error, "Failed to map source buffer memory, res %d", res);
-         simple_mtx_unlock(&device->resource_mutex);
-         return;
-      }
-
-      wb->is_mapped = 1;
+   bool temp_mapped = false;
+   void *src_base = wrapper_buffer_cpu_map_locked(device, wb, &temp_mapped);
+   if (!src_base) {
+      simple_mtx_unlock(&device->resource_mutex);
+      return;
    }
 
    for (int i = 0; i < regionCount; i++) {
@@ -6302,8 +6342,11 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
       VkDeviceSize slice_size = bcn_upload_size(format, w, h);
       VkDeviceSize upload_size = slice_size * slices;
 
-      struct wrapper_buffer *staging_wb = wrapper_bcn_staging_create(device, upload_size);
+      bool needs_flush = false;
+      struct wrapper_buffer *staging_wb =
+         wrapper_bcn_staging_create(device, upload_size, &needs_flush);
       if (!staging_wb) {
+         wrapper_buffer_cpu_unmap_locked(device, wb, temp_mapped);
          simple_mtx_unlock(&device->resource_mutex);
          return;
       }
@@ -6314,10 +6357,20 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
          wrapper_bcn_block_bytes(format);
       __atomic_add_fetch(&wrapper_bcn_fg_busy, 1, __ATOMIC_RELAXED);
       for (uint32_t s = 0; s < slices; s++)
-         decompress_bcn_format(wb->mapped_address,
+         decompress_bcn_format(src_base,
             (char *)staging_wb->mapped_address + s * slice_size, w, h, src_w, format,
             (int)(offset + s * src_slice));
       __atomic_sub_fetch(&wrapper_bcn_fg_busy, 1, __ATOMIC_RELAXED);
+
+      if (needs_flush && device->dispatch_table.FlushMappedMemoryRanges) {
+         VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = staging_wb->memory,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+         };
+         device->dispatch_table.FlushMappedMemoryRanges(device->dispatch_handle, 1, &range);
+      }
 
       /* Texture-path diagnostic (part of WRAPPER_DIAG=1): for each BCn CPU upload,
        * record the real parameters (source stride, target format, image tiling/
@@ -6347,7 +6400,7 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
                   twi->info.usage, twi->info.flags);
             fprintf(stderr, "\n");
             if (tex_n < 4) {
-               unsigned char *src = (unsigned char *)wb->mapped_address + offset;
+               unsigned char *src = (unsigned char *)src_base + offset;
                unsigned char *out = (unsigned char *)staging_wb->mapped_address;
                int ns = 96, no = (upload_size < 256) ? (int)upload_size : 256;
                fprintf(stderr, "  src:");
@@ -6364,13 +6417,7 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
                                  copy_region);
    }
 
-   if (wb->is_mapped) {
-      device->dispatch_table.UnmapMemory(device->dispatch_handle,
-         wb->memory);
-
-      wb->is_mapped = 0;
-   }
-
+   wrapper_buffer_cpu_unmap_locked(device, wb, temp_mapped);
    simple_mtx_unlock(&device->resource_mutex);
 }
 
@@ -7176,6 +7223,13 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
    }
    if (device->dsl_dyn_table)
       _mesa_hash_table_u64_destroy(device->dsl_dyn_table);
+   if (device->mapped_memory_table) {
+      hash_table_u64_foreach(device->mapped_memory_table, e)
+         free(e.data);
+      _mesa_hash_table_u64_destroy(device->mapped_memory_table);
+   }
+   if (device->device_only_memory)
+      _mesa_hash_table_u64_destroy(device->device_only_memory);
    if (device->emulate_push_descriptor) {
       hash_table_u64_foreach(device->push_dsl_table, e)
          free(e.data);
@@ -7429,4 +7483,56 @@ wrapper_lower_missing_commands(struct wrapper_device *device)
    LOWER(CmdResetEvent2, lower_reset_event2);
    LOWER(CmdWaitEvents2, lower_wait_events2);
 #undef LOWER
+}
+
+/* Safe no-op VK_EXT_debug_utils device/command-buffer/queue entrypoints.
+ * Do NOT fall through to vk_common_* because wrapper hands out raw driver
+ * handles for non-dispatchable objects and wrapper_queue/wrapper_command_buffer
+ * do not rely on vk_common debug label state. */
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_SetDebugUtilsObjectNameEXT(VkDevice device,
+                                   const VkDebugUtilsObjectNameInfoEXT *pNameInfo)
+{
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_SetDebugUtilsObjectTagEXT(VkDevice device,
+                                  const VkDebugUtilsObjectTagInfoEXT *pTagInfo)
+{
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdBeginDebugUtilsLabelEXT(VkCommandBuffer commandBuffer,
+                                   const VkDebugUtilsLabelEXT *pLabelInfo)
+{
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer)
+{
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdInsertDebugUtilsLabelEXT(VkCommandBuffer commandBuffer,
+                                    const VkDebugUtilsLabelEXT *pLabelInfo)
+{
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_QueueBeginDebugUtilsLabelEXT(VkQueue queue,
+                                     const VkDebugUtilsLabelEXT *pLabelInfo)
+{
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_QueueEndDebugUtilsLabelEXT(VkQueue queue)
+{
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_QueueInsertDebugUtilsLabelEXT(VkQueue queue,
+                                      const VkDebugUtilsLabelEXT *pLabelInfo)
+{
 }

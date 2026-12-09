@@ -423,8 +423,6 @@ bcn_selftest_push(struct wrapper_device *device, VkCommandBuffer cb, VkPipeline 
  * that fails is dropped (and destroyed with the device, since a command
  * buffer recorded before the check may use it). */
 
-#define BCN_CACHE_DIR "/data/data/app.gamenative/files/imagefs/usr/cache"
-
 static VkResult
 bcn_create_pipeline_specs(struct wrapper_device *device, const uint32_t *code, size_t size,
                           VkShaderModule *module, VkPipeline *pipeline, VkPipelineCache cache,
@@ -1990,22 +1988,21 @@ bcn_upload_cached(struct wrapper_command_buffer *wcb, struct wrapper_image *wi,
    size_t stride = (size_t)(((c->bufferRowLength ? c->bufferRowLength : w) + 3) / 4) * bb;
    size_t len = (size_t)((w + astc - 1) / astc) * ((h + astc - 1) / astc) * 16;
    simple_mtx_lock(&device->resource_mutex);
-   if (!wb->is_mapped) {
-      if (device->dispatch_table.MapMemory(device->dispatch_handle, wb->memory, wb->offset,
-                                           wb->size, 0, &wb->mapped_address) != VK_SUCCESS) {
-         simple_mtx_unlock(&device->resource_mutex);
-         return false;
-      }
-      wb->is_mapped = 1;
+   bool temp_mapped = false;
+   void *src_base = wrapper_buffer_cpu_map_locked(device, wb, &temp_mapped);
+   if (!src_base) {
+      simple_mtx_unlock(&device->resource_mutex);
+      return false;
    }
    bool inside = c->bufferOffset + stride * (nby - 1) + row <= wb->size;
+   uint8_t *blocks = inside ? malloc(len) : NULL;
+   bool loaded = blocks && wrapper_bcn_cache_load(format, stored, w, h,
+      (const uint8_t *)src_base + c->bufferOffset, row, stride, nby, blocks, len);
+   wrapper_buffer_cpu_unmap_locked(device, wb, temp_mapped);
    simple_mtx_unlock(&device->resource_mutex);
    void *map = NULL;
    struct wrapper_buffer *t = NULL;
-   uint8_t *blocks = inside ? malloc(len) : NULL;
-   bool hit = blocks && wrapper_bcn_cache_load(format, stored, w, h,
-      (const uint8_t *)wb->mapped_address + c->bufferOffset, row, stride, nby, blocks, len) &&
-      (t = bcn_transient_host_buffer(wcb, len, &map));
+   bool hit = loaded && (t = bcn_transient_host_buffer(wcb, len, &map));
    if (hit) {
       memcpy(map, blocks, len);
       VkBufferImageCopy copy = {
@@ -2113,20 +2110,20 @@ bcn_gpu_upload_region(struct wrapper_command_buffer *wcb, struct wrapper_image *
       if (!host)
          return false;
       simple_mtx_lock(&device->resource_mutex);
-      if (!wb->is_mapped) {
-         if (device->dispatch_table.MapMemory(device->dispatch_handle, wb->memory, wb->offset,
-                                              wb->size, 0, &wb->mapped_address) != VK_SUCCESS) {
-            simple_mtx_unlock(&device->resource_mutex);
-            return false;
-         }
-         wb->is_mapped = 1;
-      }
-      if (c->bufferOffset + src_row * (nby - 1) + tight > wb->size) {
+      bool temp_mapped = false;
+      void *src_base = wrapper_buffer_cpu_map_locked(device, wb, &temp_mapped);
+      if (!src_base) {
          simple_mtx_unlock(&device->resource_mutex);
          return false;
       }
-      wrapper_bcn_decode_for_astc((const uint8_t *)wb->mapped_address + c->bufferOffset, w, h,
+      if (c->bufferOffset + src_row * (nby - 1) + tight > wb->size) {
+         wrapper_buffer_cpu_unmap_locked(device, wb, temp_mapped);
+         simple_mtx_unlock(&device->resource_mutex);
+         return false;
+      }
+      wrapper_bcn_decode_for_astc((const uint8_t *)src_base + c->bufferOffset, w, h,
                                   (row_len + 3) / 4, format, map);
+      wrapper_buffer_cpu_unmap_locked(device, wb, temp_mapped);
       simple_mtx_unlock(&device->resource_mutex);
       bcn_barrier(wcb);
       VkBufferCopy bc = { 0, 0, len };

@@ -59,6 +59,11 @@ const struct vk_instance_extension_table wrapper_instance_extensions = {
    .EXT_direct_mode_display = true,
 #endif
    .EXT_headless_surface = true,
+   /* Owned by the wrapper (never forwarded to the base ICD). Mesa 26 Zink
+    * unconditionally calls vkSetDebugUtilsObjectNameEXT right after
+    * vkAllocateCommandBuffers; advertising EXT_debug_utils with safe no-op
+    * device/cmd/queue hooks prevents NULL-pointer crashes in OpenGL/Zink. */
+   .EXT_debug_utils = true,
 };
 
 #define WRAPPER_VALIDATION_LAYER "VK_LAYER_KHRONOS_validation"
@@ -213,8 +218,6 @@ static VkResult wrapper_vulkan_init()
 
       supported_instance_extensions->extensions[idx] = true;
    }
-
-   supported_instance_extensions->EXT_debug_utils = false;
 
    return VK_SUCCESS;
 }

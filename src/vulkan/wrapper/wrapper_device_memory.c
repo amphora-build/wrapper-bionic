@@ -196,6 +196,16 @@ wrapper_select_allowed_device_memory_type(struct wrapper_device *device,
          continue;
       }
 
+      if ((props->memoryTypes[idx].propertyFlags & flags) == flags) {
+         return idx;
+      }
+   }
+
+   for (idx = 0; idx < props->memoryTypeCount; idx++) {
+      if (!(allowed_type_bits & (1U << idx))) {
+         continue;
+      }
+
       if (props->memoryTypes[idx].propertyFlags & flags) {
          return idx;
       }
@@ -491,21 +501,79 @@ wrapper_device_memory_destroy(struct wrapper_device_memory *mem) {
 }
 
 static struct wrapper_device_memory *
-wrapper_device_memory_from_handle(struct wrapper_device *device,
-                                  VkDeviceMemory handle) {
-   struct wrapper_device_memory *mem = NULL;
-
-   simple_mtx_lock(&device->resource_mutex);
-
+wrapper_device_memory_from_handle_locked(struct wrapper_device *device,
+                                         VkDeviceMemory handle) {
    list_for_each_entry(struct wrapper_device_memory, data,
                        &device->device_memory_list, link) {
-      if (data->dispatch_handle == handle) {
-         mem = data;
-      }
+      if (data->dispatch_handle == handle)
+         return data;
    }
+   return NULL;
+}
 
+static struct wrapper_device_memory *
+wrapper_device_memory_from_handle(struct wrapper_device *device,
+                                  VkDeviceMemory handle) {
+   struct wrapper_device_memory *mem;
+
+   simple_mtx_lock(&device->resource_mutex);
+   mem = wrapper_device_memory_from_handle_locked(device, handle);
    simple_mtx_unlock(&device->resource_mutex);
    return mem;
+}
+
+void *
+wrapper_buffer_cpu_map_locked(struct wrapper_device *device,
+                              struct wrapper_buffer *wb,
+                              bool *temp_mapped)
+{
+   *temp_mapped = false;
+
+   /* 1) Already mapped via EXT_map_memory_placed (mmap starts at offset 0). */
+   struct wrapper_device_memory *mem =
+      wrapper_device_memory_from_handle_locked(device, wb->memory);
+   if (mem && mem->map_address) {
+      if (wb->offset + wb->size <= mem->map_size)
+         return (char *)mem->map_address + wb->offset;
+      WRAPPER_LOG(error, "Placed mapping too small for buffer (off=%llu size=%llu map=%zu)",
+                  (unsigned long long)wb->offset, (unsigned long long)wb->size, mem->map_size);
+      return NULL;
+   }
+
+   /* 2) Already mapped via vkMapMemory / vkMapMemory2KHR (e.g. DXVK persistent staging). */
+   struct wrapper_mapped_memory *mapped =
+      _mesa_hash_table_u64_search(device->mapped_memory_table, (uint64_t)wb->memory);
+   if (mapped && mapped->ptr) {
+      if (wb->offset >= mapped->offset &&
+          (mapped->size == VK_WHOLE_SIZE ||
+           wb->offset + wb->size <= mapped->offset + mapped->size)) {
+         return (char *)mapped->ptr + (wb->offset - mapped->offset);
+      }
+      WRAPPER_LOG(error, "Active host mapping does not cover buffer (buf=[%llu,%llu) map=[%llu,%llu))",
+                  (unsigned long long)wb->offset, (unsigned long long)(wb->offset + wb->size),
+                  (unsigned long long)mapped->offset, (unsigned long long)mapped->size);
+      return NULL;
+   }
+
+   /* 3) Not currently mapped: map temporarily and let caller unmap afterwards. */
+   void *ptr = NULL;
+   VkResult res = device->dispatch_table.MapMemory(device->dispatch_handle,
+      wb->memory, wb->offset, wb->size, 0, &ptr);
+   if (res != VK_SUCCESS) {
+      WRAPPER_LOG(error, "Failed to map source buffer memory, res %d", res);
+      return NULL;
+   }
+   *temp_mapped = true;
+   return ptr;
+}
+
+void
+wrapper_buffer_cpu_unmap_locked(struct wrapper_device *device,
+                                struct wrapper_buffer *wb,
+                                bool temp_mapped)
+{
+   if (temp_mapped)
+      device->dispatch_table.UnmapMemory(device->dispatch_handle, wb->memory);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -690,18 +758,44 @@ wrapper_FreeMemory(VkDevice _device, VkDeviceMemory _memory,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    struct wrapper_device_memory *mem;
 
-   mem = wrapper_device_memory_from_handle(device, _memory);
+   simple_mtx_lock(&device->resource_mutex);
+   struct wrapper_mapped_memory *mapped =
+      _mesa_hash_table_u64_search(device->mapped_memory_table, (uint64_t)_memory);
+   if (mapped) {
+      _mesa_hash_table_u64_remove(device->mapped_memory_table, (uint64_t)_memory);
+      free(mapped);
+   }
+   mem = wrapper_device_memory_from_handle_locked(device, _memory);
    if (mem) {
       mem->alloc = pAllocator;
-      return wrapper_device_memory_destroy(mem);
+      wrapper_device_memory_destroy(mem);
+      simple_mtx_unlock(&device->resource_mutex);
+      return;
    }
 
-   simple_mtx_lock(&device->resource_mutex);
    _mesa_hash_table_u64_remove(device->device_only_memory, (uint64_t)_memory);
    simple_mtx_unlock(&device->resource_mutex);
    device->dispatch_table.FreeMemory(device->dispatch_handle,
                                      _memory,
                                      pAllocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_MapMemory(VkDevice _device,
+                  VkDeviceMemory memory,
+                  VkDeviceSize offset,
+                  VkDeviceSize size,
+                  VkMemoryMapFlags flags,
+                  void **ppData)
+{
+   VkMemoryMapInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR,
+      .flags = flags,
+      .memory = memory,
+      .offset = offset,
+      .size = size,
+   };
+   return wrapper_MapMemory2KHR(_device, &info, ppData);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -721,9 +815,28 @@ wrapper_MapMemory2KHR(VkDevice _device,
    
    mem = wrapper_device_memory_from_handle(device, pMemoryMapInfo->memory);
    if (!placed_info || !mem) {
-      return device->dispatch_table.MapMemory(device->dispatch_handle,
+      result = device->dispatch_table.MapMemory(device->dispatch_handle,
          pMemoryMapInfo->memory, pMemoryMapInfo->offset, pMemoryMapInfo->size,
             0, ppData);
+      if (result == VK_SUCCESS && ppData && *ppData) {
+         simple_mtx_lock(&device->resource_mutex);
+         struct wrapper_mapped_memory *entry =
+            _mesa_hash_table_u64_search(device->mapped_memory_table,
+                                        (uint64_t)pMemoryMapInfo->memory);
+         if (!entry) {
+            entry = malloc(sizeof(*entry));
+            if (entry)
+               _mesa_hash_table_u64_insert(device->mapped_memory_table,
+                                           (uint64_t)pMemoryMapInfo->memory, entry);
+         }
+         if (entry) {
+            entry->ptr = *ppData;
+            entry->offset = pMemoryMapInfo->offset;
+            entry->size = pMemoryMapInfo->size;
+         }
+         simple_mtx_unlock(&device->resource_mutex);
+      }
+      return result;
    }
 
    WRAPPER_LOG(info, "Emulating vkMapMemory2KHR");
@@ -821,8 +934,18 @@ wrapper_UnmapMemory2KHR(VkDevice _device,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    struct wrapper_device_memory *mem;
 
-   mem = wrapper_device_memory_from_handle(device, pMemoryUnmapInfo->memory);
-   if (!mem) {
+   simple_mtx_lock(&device->resource_mutex);
+   mem = wrapper_device_memory_from_handle_locked(device, pMemoryUnmapInfo->memory);
+   if (!mem || !mem->map_address) {
+      struct wrapper_mapped_memory *mapped =
+         _mesa_hash_table_u64_search(device->mapped_memory_table,
+                                     (uint64_t)pMemoryUnmapInfo->memory);
+      if (mapped) {
+         _mesa_hash_table_u64_remove(device->mapped_memory_table,
+                                     (uint64_t)pMemoryUnmapInfo->memory);
+         free(mapped);
+      }
+      simple_mtx_unlock(&device->resource_mutex);
       device->dispatch_table.UnmapMemory(device->dispatch_handle,
          pMemoryUnmapInfo->memory);
       return VK_SUCCESS;
@@ -835,6 +958,9 @@ wrapper_UnmapMemory2KHR(VkDevice _device,
          PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
       if (mem->map_address == MAP_FAILED) {
          WRAPPER_LOG(error, "Failed to replace mapping with reserved memory");
+         mem->map_address = NULL;
+         mem->map_size = 0;
+         simple_mtx_unlock(&device->resource_mutex);
          return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
       }
    } else {
@@ -843,5 +969,6 @@ wrapper_UnmapMemory2KHR(VkDevice _device,
 
    mem->map_size = 0;
    mem->map_address = NULL;
+   simple_mtx_unlock(&device->resource_mutex);
    return VK_SUCCESS;
 }

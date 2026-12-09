@@ -339,19 +339,18 @@ wrapper_bcn_hq_capture(struct wrapper_command_buffer *wcb, struct wrapper_image 
       return;
 
    simple_mtx_lock(&device->resource_mutex);
-   if (!wb->is_mapped) {
-      if (device->dispatch_table.MapMemory(device->dispatch_handle, wb->memory, wb->offset,
-                                           wb->size, 0, &wb->mapped_address) != VK_SUCCESS) {
-         simple_mtx_unlock(&device->resource_mutex);
-         return;
-      }
-      wb->is_mapped = 1;
+   bool temp_mapped = false;
+   void *src_base = wrapper_buffer_cpu_map_locked(device, wb, &temp_mapped);
+   if (!src_base) {
+      simple_mtx_unlock(&device->resource_mutex);
+      return;
    }
    struct bcn_hq_job *j = calloc(1, sizeof(*j));
    uint8_t *in = malloc(layer_in * layers);
    uint8_t *out = malloc(layer_out * layers);
    if (!j || !in || !out || c->bufferOffset + src_slice * (layers - 1) + src_row * (nby - 1) + tight >
                             wb->size) {
+      wrapper_buffer_cpu_unmap_locked(device, wb, temp_mapped);
       simple_mtx_unlock(&device->resource_mutex);
       free(j);
       free(in);
@@ -361,8 +360,9 @@ wrapper_bcn_hq_capture(struct wrapper_command_buffer *wcb, struct wrapper_image 
    for (uint32_t l = 0; l < layers; l++)
       for (uint32_t y = 0; y < nby; y++)
          memcpy(in + l * layer_in + y * tight,
-                (const uint8_t *)wb->mapped_address + c->bufferOffset + l * src_slice + y * src_row,
+                (const uint8_t *)src_base + c->bufferOffset + l * src_slice + y * src_row,
                 tight);
+   wrapper_buffer_cpu_unmap_locked(device, wb, temp_mapped);
    simple_mtx_unlock(&device->resource_mutex);
 
    j->wi = wi;

@@ -67,12 +67,12 @@ cache_path(void)
 {
    if (!cache_dir) {
       const char *root = getenv("WRAPPER_CACHE_PATH");
+      const char *base = (root && root[0]) ? root : wrapper_get_cache_dir();
       char *dir = NULL;
-      if (asprintf(&dir, "%s/bcn_hq_%s_%s", root ? root : "/data/data/app.gamenative/files/imagefs/usr/cache",
+      if (asprintf(&dir, "%s/bcn_hq_%s_%s", base,
                    BCN_CACHE_ENCODER, wrapper_bcn_hq_settings()) < 0)
          return NULL;
-      if (root)
-         mkdir(root, 0700);
+      mkdir(base, 0700);
       if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
          free(dir);
          return NULL;

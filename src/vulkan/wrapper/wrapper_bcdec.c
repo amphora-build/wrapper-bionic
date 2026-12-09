@@ -228,8 +228,6 @@ is_astc_hdr_4x4(VkFormat format)
    return format == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK;
 }
 
-#define WRAPPER_CACHE_DIR "/data/data/app.gamenative/files/imagefs/usr/cache"
-
 struct decompression_params {
    int block_x;
    int block_x_src;
@@ -1199,8 +1197,10 @@ decompress_bcn_format(void *srcBuffer,
    if (wrapper_use_bcn_cache == -1)
       wrapper_use_bcn_cache = getenv("WRAPPER_USE_BCN_CACHE") ? atoi(getenv("WRAPPER_USE_BCN_CACHE")) : 1;
 
-   if (wrapper_cache_path == NULL)
-      wrapper_cache_path = getenv("WRAPPER_CACHE_PATH") ? getenv("WRAPPER_CACHE_PATH") : WRAPPER_CACHE_DIR;
+   if (wrapper_cache_path == NULL) {
+      const char *env = getenv("WRAPPER_CACHE_PATH");
+      wrapper_cache_path = (env && env[0]) ? env : wrapper_get_cache_dir();
+   }
 
    VkFormat img = get_format_for_bcn(format);
    int astc = is_astc(img) || is_astc_hdr_4x4(img);
@@ -1512,8 +1512,8 @@ bcn_cache_note_source(void *srcBuffer, int w, int h, int src_w,
 {
    if (!bcn_cache_enabled() || !bcn_upload_enabled() || w < 8 || h < 8)
       return;
-   const char *dir = getenv("WRAPPER_CACHE_PATH") ? getenv("WRAPPER_CACHE_PATH")
-                                                   : WRAPPER_CACHE_DIR;
+   const char *env = getenv("WRAPPER_CACHE_PATH");
+   const char *dir = (env && env[0]) ? env : wrapper_get_cache_dir();
    char *src = (char *)srcBuffer + offset;
    int block_size = get_block_size(format);
    int block_x = (w + 3) / 4;
@@ -1616,8 +1616,8 @@ bcn_scan_shader(const uint32_t *code, size_t size)
       return 0;
    if (__atomic_exchange_n(&bcn_full_res_seen, 1, __ATOMIC_RELAXED))
       return 1;
-   const char *dir = getenv("WRAPPER_CACHE_PATH") ? getenv("WRAPPER_CACHE_PATH")
-                                                   : WRAPPER_CACHE_DIR;
+   const char *env = getenv("WRAPPER_CACHE_PATH");
+   const char *dir = (env && env[0]) ? env : wrapper_get_cache_dir();
    char *path = NULL;
    if (asprintf(&path, "%s/needs_full_res", dir) >= 0) {
       FILE *fp = fopen(path, "wb");

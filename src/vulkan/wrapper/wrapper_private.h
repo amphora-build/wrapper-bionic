@@ -94,6 +94,7 @@ struct wrapper_device {
    struct list_head fence_list;
    struct hash_table_u64 *buffer_table;
    struct hash_table_u64 *device_only_memory; /* allocations the host cannot map */
+   struct hash_table_u64 *mapped_memory_table; /* VkDeviceMemory -> wrapper_mapped_memory */
    struct hash_table_u64 *image_table;
    struct hash_table_u64 *image_view_table;
    struct hash_table_u64 *imageless_fb_table;
@@ -248,6 +249,16 @@ get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer);
 bool
 wrapper_memory_device_only(struct wrapper_device *device, VkDeviceMemory memory);
 
+void *
+wrapper_buffer_cpu_map_locked(struct wrapper_device *device,
+                              struct wrapper_buffer *wb,
+                              bool *temp_mapped);
+
+void
+wrapper_buffer_cpu_unmap_locked(struct wrapper_device *device,
+                                struct wrapper_buffer *wb,
+                                bool temp_mapped);
+
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EMULATED_B8G8R8A8_CREATE_INFO_EXT 1000701234
 typedef struct VkEmulatedB8G8R8A8CreateInfoExt {
     VkStructureType          sType;
@@ -366,6 +377,12 @@ struct wrapper_command_buffer {
 
 VK_DEFINE_HANDLE_CASTS(wrapper_command_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
+
+struct wrapper_mapped_memory {
+   void *ptr;
+   VkDeviceSize offset;
+   VkDeviceSize size;
+};
 
 struct wrapper_device_memory {
    struct AHardwareBuffer *ahardware_buffer;
