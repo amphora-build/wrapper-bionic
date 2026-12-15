@@ -1,5 +1,8 @@
 #include <sys/stat.h>
+#include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
+#include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
 
@@ -4745,6 +4748,157 @@ wrapper_fold_destroy_modules(struct wrapper_device *device, VkShaderModule *modu
    }
 }
 
+/* Memory-aware pipeline compilation concurrency gate.
+ * Bounds concurrent host-driver CreateGraphicsPipelines / CreateComputePipelines
+ * calls to avoid CPU oversubscription and Android LMK kills during heavy shader
+ * compilation (e.g. UE4/5). Under low memory pressure (MemAvailable < MemTotal/8),
+ * dynamically throttles active compilations down to 1. */
+#define WRAPPER_PIPE_MEMINFO_INTERVAL_MS 300u
+
+static struct {
+   pthread_mutex_t lock;
+   pthread_cond_t cond;
+   bool initialized;
+   bool mem_sampled;
+   bool low_memory;
+   int base_limit;
+   int active;
+   uint64_t last_mem_ms;
+} wrapper_pipe_gate = {
+   .lock = PTHREAD_MUTEX_INITIALIZER,
+   .cond = PTHREAD_COND_INITIALIZER,
+};
+
+static uint64_t
+wrapper_pipe_monotonic_ms(void)
+{
+   struct timespec ts;
+   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+      return 0;
+   return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool
+wrapper_pipe_sample_low_memory(void)
+{
+   int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return false;
+
+   char buf[2048];
+   size_t total = 0;
+   while (total < sizeof(buf) - 1) {
+      ssize_t n = read(fd, buf + total, sizeof(buf) - 1 - total);
+      if (n < 0) {
+         if (errno == EINTR)
+            continue;
+         break;
+      }
+      if (n == 0)
+         break;
+      total += (size_t)n;
+   }
+   close(fd);
+   buf[total] = '\0';
+
+   unsigned long long mem_total = 0;
+   unsigned long long mem_avail = 0;
+   bool has_total = false;
+   bool has_avail = false;
+
+   char *p = buf;
+   while (*p && !(has_total && has_avail)) {
+      char *nl = strchr(p, '\n');
+      if (strncmp(p, "MemTotal:", 9) == 0) {
+         mem_total = strtoull(p + 9, NULL, 10);
+         has_total = true;
+      } else if (strncmp(p, "MemAvailable:", 13) == 0) {
+         mem_avail = strtoull(p + 13, NULL, 10);
+         has_avail = true;
+      }
+      if (!nl)
+         break;
+      p = nl + 1;
+   }
+
+   return has_total && has_avail && mem_total > 0 && mem_avail < (mem_total / 8);
+}
+
+static void
+wrapper_pipe_gate_init_locked(void)
+{
+   long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+   if (ncpu <= 0)
+      ncpu = sysconf(_SC_NPROCESSORS_CONF);
+   if (ncpu <= 0)
+      ncpu = 4;
+
+   int cap = (int)(ncpu / 2);
+   if (cap < 2)
+      cap = 2;
+   if (cap > 4)
+      cap = 4;
+
+   const char *env = getenv("WRAPPER_MAX_COMPILE_THREADS");
+   if (env && env[0]) {
+      char *end = NULL;
+      long v = strtol(env, &end, 10);
+      if (end != env && *end == '\0' && v >= 1)
+         cap = (int)(v > 64 ? 64 : v);
+   }
+
+   wrapper_pipe_gate.base_limit = cap;
+   wrapper_pipe_gate.initialized = true;
+   WRAPPER_LOG(info, "Pipeline compile gate: max_threads=%d (ncpu=%ld)", cap, ncpu);
+}
+
+static void
+wrapper_pipeline_compile_acquire(void)
+{
+   pthread_mutex_lock(&wrapper_pipe_gate.lock);
+   if (!wrapper_pipe_gate.initialized)
+      wrapper_pipe_gate_init_locked();
+
+   for (;;) {
+      uint64_t now = wrapper_pipe_monotonic_ms();
+      if (!wrapper_pipe_gate.mem_sampled ||
+          now < wrapper_pipe_gate.last_mem_ms ||
+          now - wrapper_pipe_gate.last_mem_ms >= WRAPPER_PIPE_MEMINFO_INTERVAL_MS) {
+         bool low = wrapper_pipe_sample_low_memory();
+         bool prev = wrapper_pipe_gate.low_memory;
+         wrapper_pipe_gate.low_memory = low;
+         wrapper_pipe_gate.last_mem_ms = now;
+         wrapper_pipe_gate.mem_sampled = true;
+         if (prev != low) {
+            WRAPPER_LOG(info, "Pipeline compile gate: low_memory=%d (cap=%d)",
+                        low ? 1 : 0, low ? 1 : wrapper_pipe_gate.base_limit);
+            if (!low)
+               pthread_cond_broadcast(&wrapper_pipe_gate.cond);
+         }
+      }
+
+      int limit = wrapper_pipe_gate.low_memory ? 1 : wrapper_pipe_gate.base_limit;
+      if (wrapper_pipe_gate.active < limit) {
+         wrapper_pipe_gate.active++;
+         break;
+      }
+      pthread_cond_wait(&wrapper_pipe_gate.cond, &wrapper_pipe_gate.lock);
+   }
+   pthread_mutex_unlock(&wrapper_pipe_gate.lock);
+}
+
+static void
+wrapper_pipeline_compile_release(void)
+{
+   pthread_mutex_lock(&wrapper_pipe_gate.lock);
+   if (wrapper_pipe_gate.active > 0)
+      wrapper_pipe_gate.active--;
+   int limit = wrapper_pipe_gate.low_memory ? 1 : wrapper_pipe_gate.base_limit;
+   if (wrapper_pipe_gate.active < limit)
+      pthread_cond_signal(&wrapper_pipe_gate.cond);
+   pthread_mutex_unlock(&wrapper_pipe_gate.lock);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                                uint32_t createInfoCount,
@@ -4766,12 +4920,16 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
    VkPipelineCache eff_cache = use_disk_pc ? device->disk_pipeline_cache : pipelineCache;
 
    if ((!wrapper_lowers_inline_shaders(device) && !fold) || !createInfoCount) {
+      if (createInfoCount)
+         wrapper_pipeline_compile_acquire();
       if (use_disk_pc)
          pthread_rwlock_rdlock(&device->disk_pc_lock);
       VkResult res = device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
          eff_cache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
       if (use_disk_pc)
          pthread_rwlock_unlock(&device->disk_pc_lock);
+      if (createInfoCount)
+         wrapper_pipeline_compile_release();
       if (res == VK_SUCCESS)
          wrapper_disk_pc_note_pipelines(device, eff_cache, createInfoCount);
       return res;
@@ -4803,12 +4961,14 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
    }
 
    if (result == VK_SUCCESS) {
+      wrapper_pipeline_compile_acquire();
       if (use_disk_pc)
          pthread_rwlock_rdlock(&device->disk_pc_lock);
       result = device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
          eff_cache, createInfoCount, infos, pAllocator, pPipelines);
       if (use_disk_pc)
          pthread_rwlock_unlock(&device->disk_pc_lock);
+      wrapper_pipeline_compile_release();
       if (result == VK_SUCCESS)
          wrapper_disk_pc_note_pipelines(device, eff_cache, createInfoCount);
    } else
@@ -5088,31 +5248,33 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
    if (result != VK_SUCCESS) {
       for (uint32_t i = 0; i < createInfoCount; i++)
          pPipelines[i] = VK_NULL_HANDLE;
-   } else if (stride_emulated) {
+   } else {
+      if (createInfoCount)
+         wrapper_pipeline_compile_acquire();
       if (use_disk_pc)
          pthread_rwlock_rdlock(&device->disk_pc_lock);
-      for (uint32_t i = 0; i < createInfoCount; i++) {
-         VkResult r = wrapper_stride_wants(device, &driver_infos[i])
-            ? wrapper_stride_create(device, eff_cache, &driver_infos[i], pAllocator,
-                                    &pPipelines[i])
-            : device->dispatch_table.CreateGraphicsPipelines(device->dispatch_handle,
-                 eff_cache, 1, &driver_infos[i], pAllocator, &pPipelines[i]);
-         if (r != VK_SUCCESS) {
-            pPipelines[i] = VK_NULL_HANDLE;
-            if (result == VK_SUCCESS)
-               result = r;
+      if (stride_emulated) {
+         for (uint32_t i = 0; i < createInfoCount; i++) {
+            VkResult r = wrapper_stride_wants(device, &driver_infos[i])
+               ? wrapper_stride_create(device, eff_cache, &driver_infos[i], pAllocator,
+                                       &pPipelines[i])
+               : device->dispatch_table.CreateGraphicsPipelines(device->dispatch_handle,
+                    eff_cache, 1, &driver_infos[i], pAllocator, &pPipelines[i]);
+            if (r != VK_SUCCESS) {
+               pPipelines[i] = VK_NULL_HANDLE;
+               if (result == VK_SUCCESS)
+                  result = r;
+            }
          }
+      } else {
+         result = device->dispatch_table.CreateGraphicsPipelines(
+            device->dispatch_handle, eff_cache, createInfoCount, driver_infos,
+            pAllocator, pPipelines);
       }
       if (use_disk_pc)
          pthread_rwlock_unlock(&device->disk_pc_lock);
-   } else {
-      if (use_disk_pc)
-         pthread_rwlock_rdlock(&device->disk_pc_lock);
-      result = device->dispatch_table.CreateGraphicsPipelines(
-         device->dispatch_handle, eff_cache, createInfoCount, driver_infos,
-         pAllocator, pPipelines);
-      if (use_disk_pc)
-         pthread_rwlock_unlock(&device->disk_pc_lock);
+      if (createInfoCount)
+         wrapper_pipeline_compile_release();
    }
 
    if (result == VK_SUCCESS)
