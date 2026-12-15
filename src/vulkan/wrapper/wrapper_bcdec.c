@@ -228,18 +228,28 @@ is_astc_hdr_4x4(VkFormat format)
    return format == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK;
 }
 
-struct decompression_params {
-   int block_x;
-   int block_x_src;
-   int block_y_count;
-   int block_y_start;
-   int stride;
-   int texel_size;
+/* L1-resident 4-row strip buffer and persistent 3-worker pthread pool for CPU
+ * BCn decoding. Small textures (< 1024 blocks or < 4 block-rows) decode on the
+ * calling thread with zero synchronization; larger textures split block-rows
+ * across 3 persistent workers + calling thread (up to 4 threads total). */
+#define BCN_STRIP_ROW_BYTES      4096
+#define BCN_STRIP_BUF_BYTES      (4 * BCN_STRIP_ROW_BYTES)
+#define BCN_POOL_WORKERS         3
+#define BCN_PARALLEL_MIN_BLOCKS  1024
+#define BCN_PARALLEL_MIN_BLOCK_Y 4
+
+struct bcn_decode_job {
+   const char *src;
+   uint8_t *dst;
    int w;
    int h;
+   int block_x;
+   int block_x_src;
+   int block_y;
+   int dst_stride;
+   int texel_size;
    VkFormat format;
-   char *src;
-   char *dst;
+   int for_astc;
 };
 
 static int
@@ -326,93 +336,330 @@ bcn_decode_rg_rgba(VkFormat format, const char *src, unsigned char *dst, int str
    }
 }
 
-static void *
-decompression_routine(void *args)
+static void
+bcn_decode_rows(const struct bcn_decode_job *job, int by_start, int by_end)
 {
-   struct decompression_params *params = args;
+   __attribute__((aligned(64))) uint8_t strip_buf[BCN_STRIP_BUF_BYTES];
 
-   char *dst_base = params->dst;
-   int block_size = get_block_size(params->format);
+   const char *src = job->src;
+   uint8_t *dst = job->dst;
+   const int w = job->w;
+   const int h = job->h;
+   const int block_x = job->block_x;
+   const int block_x_src = job->block_x_src;
+   const int dst_stride = job->dst_stride;
+   const int texel_size = job->texel_size;
+   const VkFormat format = job->format;
+   const int for_astc = job->for_astc;
+   const int block_size = get_block_size(format);
+   const int is_signed = format == VK_FORMAT_BC4_SNORM_BLOCK ||
+                         format == VK_FORMAT_BC5_SNORM_BLOCK ||
+                         format == VK_FORMAT_BC6H_SFLOAT_BLOCK;
+   const int chunk_blocks = BCN_STRIP_ROW_BYTES / (4 * texel_size);
 
-   for (int by = 0; by < params->block_y_count; by++) {
-      for (int bx = 0; bx < params->block_x; bx++) {
-         int pixel_x = (bx * 4);
-         int pixel_y = (by + params->block_y_start) * 4;
-         /* Explicit source addressing using the source row block stride, so a
-          * padded bufferRowLength does not misalign subsequent rows. */
-         char *src = params->src +
-            ((size_t)by * params->block_x_src + bx) * block_size;
+   for (int by = by_start; by < by_end; by++) {
+      const int pixel_y0 = by * 4;
+      const int rows = MIN2(4, h - pixel_y0);
 
-         uint8_t scratch[128];
-         int pitch = params->texel_size * 4;
-         int is_signed = params->format == VK_FORMAT_BC4_SNORM_BLOCK ||
-                         params->format == VK_FORMAT_BC5_SNORM_BLOCK ||
-                         params->format == VK_FORMAT_BC6H_SFLOAT_BLOCK;
+      for (int bx0 = 0; bx0 < block_x; bx0 += chunk_blocks) {
+         const int nblocks = MIN2(chunk_blocks, block_x - bx0);
+         const int strip_pitch = nblocks * 4 * texel_size;
+         const char *src_row = src + ((size_t)by * block_x_src + bx0) * block_size;
 
-         switch (params->format) {
-            case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-            case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
-               bcdec_bc1(src, scratch, pitch);
-               for (int i = 0; i < 16; i++)
-                  scratch[i * 4 + 3] = 255;
-               break;
-            case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-            case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-               bcdec_bc1(src, scratch, pitch);
-               break;
-            case VK_FORMAT_BC2_SRGB_BLOCK:
-            case VK_FORMAT_BC2_UNORM_BLOCK:
-               bcdec_bc2(src, scratch, pitch);
-               break;
-            case VK_FORMAT_BC3_UNORM_BLOCK:
-            case VK_FORMAT_BC3_SRGB_BLOCK:
-               bcdec_bc3(src, scratch, pitch);
-               break;
-            case VK_FORMAT_BC4_UNORM_BLOCK:
-            case VK_FORMAT_BC4_SNORM_BLOCK:
-               bcdec_bc4(src, scratch, pitch, is_signed);
-               break;
-            case VK_FORMAT_BC5_SNORM_BLOCK:
-            case VK_FORMAT_BC5_UNORM_BLOCK:
-               bcdec_bc5(src, scratch, pitch, is_signed);
-               break;
-            case VK_FORMAT_BC6H_SFLOAT_BLOCK:
-            case VK_FORMAT_BC6H_UFLOAT_BLOCK: {
-               uint16_t rgb[48];
-               uint16_t *rgba = (uint16_t *)scratch;
-               bcdec_bc6h_half(src, rgb, 12, is_signed);
-               if (params->texel_size == 4) {
-                  for (int i = 0; i < 16; i++)
-                     ((uint32_t *)scratch)[i] = bcn_half_to_b10g11r11(rgb + i * 3);
-                  break;
+         switch (format) {
+         case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+         case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+            for (int k = 0; k < nblocks; k++) {
+               uint8_t *blk_dst = strip_buf + (size_t)k * 16;
+               bcdec_bc1(src_row + (size_t)k * block_size, blk_dst, strip_pitch);
+               for (int y = 0; y < 4; y++) {
+                  uint8_t *row = blk_dst + (size_t)y * strip_pitch;
+                  row[3] = 255;
+                  row[7] = 255;
+                  row[11] = 255;
+                  row[15] = 255;
                }
-               for (int i = 0; i < 16; i++) {
-                  rgba[i * 4 + 0] = rgb[i * 3 + 0];
-                  rgba[i * 4 + 1] = rgb[i * 3 + 1];
-                  rgba[i * 4 + 2] = rgb[i * 3 + 2];
-                  rgba[i * 4 + 3] = 0x3c00;
-               }
-               break;
             }
-            case VK_FORMAT_BC7_SRGB_BLOCK:
-            case VK_FORMAT_BC7_UNORM_BLOCK:
-               bcdec_bc7(src, scratch, pitch);
-               break;
-            default:
-               memset(scratch, 0, sizeof(scratch));
-               break;
+            break;
+         case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+         case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+            for (int k = 0; k < nblocks; k++) {
+               bcdec_bc1(src_row + (size_t)k * block_size,
+                         strip_buf + (size_t)k * 16, strip_pitch);
+            }
+            break;
+         case VK_FORMAT_BC2_SRGB_BLOCK:
+         case VK_FORMAT_BC2_UNORM_BLOCK:
+            for (int k = 0; k < nblocks; k++) {
+               bcdec_bc2(src_row + (size_t)k * block_size,
+                         strip_buf + (size_t)k * 16, strip_pitch);
+            }
+            break;
+         case VK_FORMAT_BC3_UNORM_BLOCK:
+         case VK_FORMAT_BC3_SRGB_BLOCK:
+            for (int k = 0; k < nblocks; k++) {
+               bcdec_bc3(src_row + (size_t)k * block_size,
+                         strip_buf + (size_t)k * 16, strip_pitch);
+            }
+            break;
+         case VK_FORMAT_BC4_UNORM_BLOCK:
+            if (for_astc) {
+               for (int k = 0; k < nblocks; k++) {
+                  bcn_decode_rg_rgba(format, src_row + (size_t)k * block_size,
+                                     strip_buf + (size_t)k * 16, strip_pitch);
+               }
+            } else {
+               for (int k = 0; k < nblocks; k++) {
+                  bcdec_bc4(src_row + (size_t)k * block_size,
+                            strip_buf + (size_t)k * 4, strip_pitch, 0);
+               }
+            }
+            break;
+         case VK_FORMAT_BC4_SNORM_BLOCK:
+            if (for_astc) {
+               memset(strip_buf, 0, (size_t)4 * strip_pitch);
+            } else {
+               for (int k = 0; k < nblocks; k++) {
+                  bcdec_bc4(src_row + (size_t)k * block_size,
+                            strip_buf + (size_t)k * 4, strip_pitch, 1);
+               }
+            }
+            break;
+         case VK_FORMAT_BC5_UNORM_BLOCK:
+            if (for_astc) {
+               for (int k = 0; k < nblocks; k++) {
+                  bcn_decode_rg_rgba(format, src_row + (size_t)k * block_size,
+                                     strip_buf + (size_t)k * 16, strip_pitch);
+               }
+            } else {
+               for (int k = 0; k < nblocks; k++) {
+                  bcdec_bc5(src_row + (size_t)k * block_size,
+                            strip_buf + (size_t)k * 8, strip_pitch, 0);
+               }
+            }
+            break;
+         case VK_FORMAT_BC5_SNORM_BLOCK:
+            if (for_astc) {
+               memset(strip_buf, 0, (size_t)4 * strip_pitch);
+            } else {
+               for (int k = 0; k < nblocks; k++) {
+                  bcdec_bc5(src_row + (size_t)k * block_size,
+                            strip_buf + (size_t)k * 8, strip_pitch, 1);
+               }
+            }
+            break;
+         case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+         case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+            for (int k = 0; k < nblocks; k++) {
+               uint16_t rgb[48];
+               uint8_t *blk_dst = strip_buf + (size_t)k * 4 * texel_size;
+               bcdec_bc6h_half(src_row + (size_t)k * block_size, rgb, 12, is_signed);
+               if (!for_astc && texel_size == 4) {
+                  for (int y = 0; y < 4; y++) {
+                     uint32_t *row = (uint32_t *)(blk_dst + (size_t)y * strip_pitch);
+                     const uint16_t *rgb_row = rgb + y * 12;
+                     for (int x = 0; x < 4; x++)
+                        row[x] = bcn_half_to_b10g11r11(rgb_row + x * 3);
+                  }
+               } else if (for_astc) {
+                  for (int y = 0; y < 4; y++) {
+                     uint16_t *row = (uint16_t *)(blk_dst + (size_t)y * strip_pitch);
+                     const uint16_t *rgb_row = rgb + y * 12;
+                     for (int x = 0; x < 4; x++) {
+                        uint16_t r = rgb_row[x * 3 + 0];
+                        uint16_t g = rgb_row[x * 3 + 1];
+                        uint16_t b = rgb_row[x * 3 + 2];
+                        row[x * 4 + 0] = (r & 0x8000) ? 0 : r;
+                        row[x * 4 + 1] = (g & 0x8000) ? 0 : g;
+                        row[x * 4 + 2] = (b & 0x8000) ? 0 : b;
+                        row[x * 4 + 3] = 0x3c00;
+                     }
+                  }
+               } else {
+                  for (int y = 0; y < 4; y++) {
+                     uint16_t *row = (uint16_t *)(blk_dst + (size_t)y * strip_pitch);
+                     const uint16_t *rgb_row = rgb + y * 12;
+                     for (int x = 0; x < 4; x++) {
+                        row[x * 4 + 0] = rgb_row[x * 3 + 0];
+                        row[x * 4 + 1] = rgb_row[x * 3 + 1];
+                        row[x * 4 + 2] = rgb_row[x * 3 + 2];
+                        row[x * 4 + 3] = 0x3c00;
+                     }
+                  }
+               }
+            }
+            break;
+         case VK_FORMAT_BC7_SRGB_BLOCK:
+         case VK_FORMAT_BC7_UNORM_BLOCK:
+            for (int k = 0; k < nblocks; k++) {
+               bcdec_bc7(src_row + (size_t)k * block_size,
+                         strip_buf + (size_t)k * 16, strip_pitch);
+            }
+            break;
+         default:
+            if (for_astc) {
+               for (int k = 0; k < nblocks; k++) {
+                  bcdec_bc7(src_row + (size_t)k * block_size,
+                            strip_buf + (size_t)k * 16, strip_pitch);
+               }
+            } else {
+               memset(strip_buf, 0, (size_t)4 * strip_pitch);
+            }
+            break;
          }
 
-         int cols = MIN2(4, params->w - pixel_x);
-         int rows = MIN2(4, params->h - pixel_y);
-         for (int y = 0; y < rows; y++)
-            memcpy(dst_base + (size_t)(pixel_y + y) * params->stride +
-                      (size_t)pixel_x * params->texel_size,
-                   scratch + y * pitch, (size_t)cols * params->texel_size);
+         const int pixel_x0 = bx0 * 4;
+         const int chunk_pixels = MIN2(nblocks * 4, w - pixel_x0);
+         const size_t copy_bytes = (size_t)chunk_pixels * texel_size;
+         uint8_t *dst_base = dst + (size_t)pixel_y0 * dst_stride +
+                             (size_t)pixel_x0 * texel_size;
+         for (int y = 0; y < rows; y++) {
+            memcpy(dst_base + (size_t)y * dst_stride,
+                   strip_buf + (size_t)y * strip_pitch, copy_bytes);
+         }
       }
    }
+}
 
+static struct {
+   pthread_mutex_t lock;
+   pthread_cond_t work_cond;
+   pthread_cond_t done_cond;
+   int worker_count;
+   int busy;
+   uint64_t generation;
+   int pending;
+   const struct bcn_decode_job *job;
+   int row_start[BCN_POOL_WORKERS];
+   int row_end[BCN_POOL_WORKERS];
+} bcn_pool;
+
+static pthread_once_t bcn_pool_once = PTHREAD_ONCE_INIT;
+static pthread_once_t bcn_thread_opt_once = PTHREAD_ONCE_INIT;
+static int bcn_no_thread_opt;
+
+static void
+bcn_thread_opt_init(void)
+{
+   const char *e = getenv("WRAPPER_NO_BCN_THREAD");
+   bcn_no_thread_opt = (e && atoi(e) != 0) ? 1 : 0;
+}
+
+static int
+bcn_threading_disabled(void)
+{
+   pthread_once(&bcn_thread_opt_once, bcn_thread_opt_init);
+   return bcn_no_thread_opt;
+}
+
+static void *
+bcn_pool_worker(void *arg)
+{
+   const int id = (int)(uintptr_t)arg;
+   uint64_t seen_gen = 0;
+
+   pthread_mutex_lock(&bcn_pool.lock);
+   for (;;) {
+      while (bcn_pool.generation == seen_gen)
+         pthread_cond_wait(&bcn_pool.work_cond, &bcn_pool.lock);
+
+      seen_gen = bcn_pool.generation;
+      const struct bcn_decode_job *job = bcn_pool.job;
+      int y0 = bcn_pool.row_start[id];
+      int y1 = bcn_pool.row_end[id];
+      pthread_mutex_unlock(&bcn_pool.lock);
+
+      if (y0 < y1)
+         bcn_decode_rows(job, y0, y1);
+
+      pthread_mutex_lock(&bcn_pool.lock);
+      if (--bcn_pool.pending == 0)
+         pthread_cond_signal(&bcn_pool.done_cond);
+   }
    return NULL;
+}
+
+static void
+bcn_pool_init(void)
+{
+   pthread_mutex_init(&bcn_pool.lock, NULL);
+   pthread_cond_init(&bcn_pool.work_cond, NULL);
+   pthread_cond_init(&bcn_pool.done_cond, NULL);
+
+   pthread_attr_t attr;
+   bool has_attr = pthread_attr_init(&attr) == 0;
+   if (has_attr)
+      pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+   int created = 0;
+   for (int i = 0; i < BCN_POOL_WORKERS; i++) {
+      pthread_t tid;
+      if (pthread_create(&tid, has_attr ? &attr : NULL, bcn_pool_worker,
+                         (void *)(uintptr_t)i) != 0)
+         break;
+      if (!has_attr)
+         pthread_detach(tid);
+      created++;
+   }
+   if (has_attr)
+      pthread_attr_destroy(&attr);
+
+   bcn_pool.worker_count = created;
+}
+
+static void
+bcn_decode_dispatch(const struct bcn_decode_job *job)
+{
+   if (job->w <= 0 || job->h <= 0 || job->block_x <= 0 || job->block_y <= 0)
+      return;
+
+   int64_t total_blocks = (int64_t)job->block_x * job->block_y;
+   if (total_blocks < BCN_PARALLEL_MIN_BLOCKS ||
+       job->block_y < BCN_PARALLEL_MIN_BLOCK_Y ||
+       bcn_threading_disabled()) {
+      bcn_decode_rows(job, 0, job->block_y);
+      return;
+   }
+
+   pthread_once(&bcn_pool_once, bcn_pool_init);
+
+   pthread_mutex_lock(&bcn_pool.lock);
+   const int nworkers = bcn_pool.worker_count;
+   if (nworkers <= 0 || bcn_pool.busy) {
+      pthread_mutex_unlock(&bcn_pool.lock);
+      bcn_decode_rows(job, 0, job->block_y);
+      return;
+   }
+
+   bcn_pool.busy = 1;
+   const int total_threads = nworkers + 1;
+   const int base = job->block_y / total_threads;
+   const int rem = job->block_y % total_threads;
+   int cur = 0;
+   for (int i = 0; i < nworkers; i++) {
+      int rows = base + (i < rem ? 1 : 0);
+      bcn_pool.row_start[i] = cur;
+      bcn_pool.row_end[i] = cur + rows;
+      cur += rows;
+   }
+   const int caller_y0 = cur;
+   const int caller_y1 = job->block_y;
+
+   bcn_pool.job = job;
+   bcn_pool.pending = nworkers;
+   bcn_pool.generation++;
+   pthread_cond_broadcast(&bcn_pool.work_cond);
+   pthread_mutex_unlock(&bcn_pool.lock);
+
+   if (caller_y0 < caller_y1)
+      bcn_decode_rows(job, caller_y0, caller_y1);
+
+   pthread_mutex_lock(&bcn_pool.lock);
+   while (bcn_pool.pending > 0)
+      pthread_cond_wait(&bcn_pool.done_cond, &bcn_pool.lock);
+   bcn_pool.job = NULL;
+   bcn_pool.busy = 0;
+   pthread_mutex_unlock(&bcn_pool.lock);
 }
 
 VkFormat 
@@ -947,58 +1194,22 @@ static void
 bcn_decode_for_astc(const char *src, int w, int h, int block_x_src, VkFormat format,
                     uint8_t *out)
 {
-   int block_size = get_block_size(format);
    int hdr = format == VK_FORMAT_BC6H_UFLOAT_BLOCK || format == VK_FORMAT_BC6H_SFLOAT_BLOCK;
    int texel = hdr ? 8 : 4;
-   for (int by = 0; by < (h + 3) / 4; by++) {
-      for (int bx = 0; bx < (w + 3) / 4; bx++) {
-         const char *blk = src + ((size_t)by * block_x_src + bx) * block_size;
-         uint8_t tile[128];
-         switch (format) {
-         case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-         case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
-            bcdec_bc1(blk, tile, 16);
-            for (int i = 0; i < 16; i++)
-               tile[i * 4 + 3] = 255;
-            break;
-         case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-         case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-            bcdec_bc1(blk, tile, 16);
-            break;
-         case VK_FORMAT_BC2_UNORM_BLOCK:
-         case VK_FORMAT_BC2_SRGB_BLOCK:
-            bcdec_bc2(blk, tile, 16);
-            break;
-         case VK_FORMAT_BC3_UNORM_BLOCK:
-         case VK_FORMAT_BC3_SRGB_BLOCK:
-            bcdec_bc3(blk, tile, 16);
-            break;
-         case VK_FORMAT_BC4_UNORM_BLOCK:
-         case VK_FORMAT_BC5_UNORM_BLOCK:
-            bcn_decode_rg_rgba(format, blk, tile, 16);
-            break;
-         case VK_FORMAT_BC6H_UFLOAT_BLOCK:
-         case VK_FORMAT_BC6H_SFLOAT_BLOCK: {
-            uint16_t rgb[48];
-            uint16_t *rgba = (uint16_t *)tile;
-            bcdec_bc6h_half(blk, rgb, 12, format == VK_FORMAT_BC6H_SFLOAT_BLOCK);
-            for (int i = 0; i < 16; i++) {
-               for (int c = 0; c < 3; c++)
-                  rgba[i * 4 + c] = (rgb[i * 3 + c] & 0x8000) ? 0 : rgb[i * 3 + c];
-               rgba[i * 4 + 3] = 0x3c00;
-            }
-            break;
-         }
-         default:
-            bcdec_bc7(blk, tile, 16);
-            break;
-         }
-         int cols = MIN2(4, w - bx * 4), rows = MIN2(4, h - by * 4);
-         for (int y = 0; y < rows; y++)
-            memcpy(out + ((size_t)(by * 4 + y) * w + bx * 4) * texel, tile + y * 4 * texel,
-                   (size_t)cols * texel);
-      }
-   }
+   struct bcn_decode_job job = {
+      .src = src,
+      .dst = out,
+      .w = w,
+      .h = h,
+      .block_x = (w + 3) / 4,
+      .block_x_src = block_x_src,
+      .block_y = (h + 3) / 4,
+      .dst_stride = w * texel,
+      .texel_size = texel,
+      .format = format,
+      .for_astc = 1,
+   };
+   bcn_decode_dispatch(&job);
 }
 
 static int
@@ -1184,15 +1395,11 @@ decompress_bcn_format(void *srcBuffer,
 					  int offset)
 {
    static int wrapper_mark_bcn =  -1;
-   static int wrapper_no_bcn_thread = -1;
    static int wrapper_use_bcn_cache = -1;
    static const char *wrapper_cache_path = NULL;
 
    if (wrapper_mark_bcn == -1)
       wrapper_mark_bcn = getenv("WRAPPER_MARK_BCN") && atoi(getenv("WRAPPER_MARK_BCN"));
-
-   if (wrapper_no_bcn_thread == -1)
-      wrapper_no_bcn_thread = getenv("WRAPPER_NO_BCN_THREAD") && atoi(getenv("WRAPPER_NO_BCN_THREAD"));
 
    if (wrapper_use_bcn_cache == -1)
       wrapper_use_bcn_cache = getenv("WRAPPER_USE_BCN_CACHE") ? atoi(getenv("WRAPPER_USE_BCN_CACHE")) : 1;
@@ -1333,66 +1540,23 @@ decompress_bcn_format(void *srcBuffer,
                                 (t2.tv_sec - t1.tv_sec) * 1e3 + (t2.tv_nsec - t1.tv_nsec) / 1e6);
          free(texels);
       }
-   } else if (wrapper_no_bcn_thread) {
-      WRAPPER_LOG(bcn, "Decompressing %dx%d BCN %d texture from main thread",
-         w, h, format);
-         
-      struct decompression_params args[1];
-      args[0].src = src;
-      args[0].dst = dst;
-      args[0].block_x = block_x;
-      args[0].block_x_src = block_x_src;
-      args[0].format = format;
-      args[0].block_y_count = block_y;
-      args[0].block_y_start = 0;
-      args[0].stride = stride;
-      args[0].texel_size = texel_size;
-      args[0].w = w;
-      args[0].h = h;
-      decompression_routine(&args[0]);
    } else {
-      int core_count = sysconf(_SC_NPROCESSORS_CONF);
-      int num_threads;
-      if (block_y >= core_count)
-         num_threads = core_count;
-      else if (block_y >= 4)
-         num_threads = 4;
-      else
-         num_threads = 1;
-      
-      int rows_per_thread = block_y / num_threads;
-      int rem = block_y % num_threads;
+      WRAPPER_LOG(bcn, "Decompressing %dx%d BCN %d texture", w, h, format);
 
-      pthread_t *threads = malloc(sizeof(pthread_t) * num_threads);
-      struct decompression_params *args = malloc(sizeof(struct decompression_params) * num_threads);
-      int current_row = 0;
-
-      WRAPPER_LOG(bcn, "Decompressing %dx%d BCN %d texture using %d threads",
-         w, h, format, num_threads);
-
-      for (int i = 0; i < num_threads; i++) {
-         int rows = rows_per_thread + ((i < rem) ? 1 : 0);
-         args[i].src = src + ((size_t)current_row * block_x_src * block_size);
-         args[i].dst = dst;
-         args[i].block_x = block_x;
-         args[i].block_x_src = block_x_src;
-         args[i].format = format;
-         args[i].block_y_count = rows;
-         args[i].block_y_start = current_row;
-         args[i].stride = stride;
-         args[i].texel_size = texel_size;
-         args[i].w = w;
-         args[i].h = h;
-         pthread_create(&threads[i], NULL, decompression_routine, &args[i]);
-         current_row += rows;
-      }
-   
-      for (int i = 0; i < num_threads; i++) {
-         pthread_join(threads[i], NULL);
-      }
-
-      free(threads);
-      free(args);
+      struct bcn_decode_job job = {
+         .src = src,
+         .dst = (uint8_t *)dst,
+         .w = w,
+         .h = h,
+         .block_x = block_x,
+         .block_x_src = block_x_src,
+         .block_y = block_y,
+         .dst_stride = stride,
+         .texel_size = texel_size,
+         .format = format,
+         .for_astc = 0,
+      };
+      bcn_decode_dispatch(&job);
    }
 
    if (wrapper_use_bcn_cache && cache_filename) {
