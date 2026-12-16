@@ -31,6 +31,18 @@ is_astc(VkFormat format);
 int
 is_astc_hdr_4x4(VkFormat format);
 
+int
+is_etc2_eac(VkFormat format);
+
+int
+bcn_etc2_block_bytes(VkFormat format);
+
+int
+bcn_policy_etc2(void);
+
+void
+bcn_set_etc2(int on);
+
 const char *
 bcn_policy_desc(void);
 

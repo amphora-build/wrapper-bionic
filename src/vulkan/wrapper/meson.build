@@ -127,6 +127,7 @@ wrapper_files = files(
   'spirv_patcher.cpp',
   'wrapper_astcenc.cpp',
   'wrapper_bcdec.c',
+  'wrapper_bcn_etc2.c',
   'wrapper_bcn_gpu.c',
   'wrapper_bcn_hq.c',
   'wrapper_bcn_cache.c',

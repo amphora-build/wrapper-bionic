@@ -1,4 +1,5 @@
 #include "wrapper_bcdec.h"
+#include "wrapper_bcn_etc2.h"
 #include "wrapper_bcn_gpu.h"
 #include "wrapper_log.h"
 #include "wrapper_util.h"
@@ -90,6 +91,7 @@ static struct {
 
 static pthread_once_t bcn_pol_once = PTHREAD_ONCE_INIT;
 static int bcn_astc_hdr;
+static int bcn_etc2;
 
 static void
 bcn_policy_parse(void)
@@ -180,6 +182,60 @@ bcn_set_astc_hdr(int on)
    __atomic_store_n(&bcn_astc_hdr, on, __ATOMIC_RELAXED);
 }
 
+int
+bcn_policy_etc2(void)
+{
+   static int e = -1;
+   if (e == -1) {
+      const char *env = getenv("WRAPPER_BCN_ETC2");
+      e = env ? (atoi(env) != 0) : 1;
+   }
+   return astc_enabled() && e;
+}
+
+void
+bcn_set_etc2(int on)
+{
+   __atomic_store_n(&bcn_etc2, on, __ATOMIC_RELAXED);
+}
+
+int
+is_etc2_eac(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
+   case VK_FORMAT_EAC_R11_UNORM_BLOCK:
+   case VK_FORMAT_EAC_R11_SNORM_BLOCK:
+   case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
+   case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
+      return 1;
+   default:
+      return 0;
+   }
+}
+
+int
+bcn_etc2_block_bytes(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
+   case VK_FORMAT_EAC_R11_UNORM_BLOCK:
+   case VK_FORMAT_EAC_R11_SNORM_BLOCK:
+      return 8;
+   case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
+   case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
+      return 16;
+   default:
+      return 0;
+   }
+}
+
 /* ASTC block edge for a BCn format: the policy entry, else the largest block
  * that is not bigger than the BC block in bits per texel. BC1 and BC4 hold
  * 4 bits per texel, so they take 6x6 (3.56); the 8-bit formats take 4x4.
@@ -250,6 +306,7 @@ struct bcn_decode_job {
    int texel_size;
    VkFormat format;
    int for_astc;
+   int for_etc2;
 };
 
 static int
@@ -339,6 +396,13 @@ bcn_decode_rg_rgba(VkFormat format, const char *src, unsigned char *dst, int str
 static void
 bcn_decode_rows(const struct bcn_decode_job *job, int by_start, int by_end)
 {
+   if (job->for_etc2) {
+      wrapper_bcn_transcode_etc2_rows((const uint8_t *)job->src, job->dst,
+                                      job->block_x, job->block_x_src,
+                                      by_start, by_end, job->format);
+      return;
+   }
+
    __attribute__((aligned(64))) uint8_t strip_buf[BCN_STRIP_BUF_BYTES];
 
    const char *src = job->src;
@@ -705,6 +769,40 @@ VkFormat
 get_format_for_bcn(VkFormat bcn_format)
 {
    if (astc_enabled()) {
+      if (__atomic_load_n(&bcn_etc2, __ATOMIC_RELAXED)) {
+         switch (bcn_format) {
+         case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+            if (!bcn_policy_block(BCN_POL_BC1) && !astc_block8())
+               return VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+            break;
+         case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+            if (!bcn_policy_block(BCN_POL_BC1) && !astc_block8())
+               return VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK;
+            break;
+         case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+            if (!bcn_policy_block(BCN_POL_BC1) && !astc_block8())
+               return VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;
+            break;
+         case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+            if (!bcn_policy_block(BCN_POL_BC1) && !astc_block8())
+               return VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK;
+            break;
+         case VK_FORMAT_BC4_UNORM_BLOCK:
+            if (!bcn_policy_block(BCN_POL_BC4) && !astc_block8())
+               return VK_FORMAT_EAC_R11_UNORM_BLOCK;
+            break;
+         case VK_FORMAT_BC4_SNORM_BLOCK:
+            return VK_FORMAT_EAC_R11_SNORM_BLOCK;
+         case VK_FORMAT_BC5_UNORM_BLOCK:
+            if (!bcn_policy_block(BCN_POL_BC5))
+               return VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
+            break;
+         case VK_FORMAT_BC5_SNORM_BLOCK:
+            return VK_FORMAT_EAC_R11G11_SNORM_BLOCK;
+         default:
+            break;
+         }
+      }
       int idx = -1;
       switch (bcn_format) {
       case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
@@ -753,6 +851,8 @@ get_format_for_bcn(VkFormat bcn_format)
 static double
 bcn_stored_bits_per_texel(VkFormat img)
 {
+   if (is_etc2_eac(img))
+      return bcn_etc2_block_bytes(img) / 2.0;
    if (is_astc_6x6(img))
       return 128.0 / 36.0;
    if (is_astc_8x8(img))
@@ -765,6 +865,17 @@ bcn_stored_bits_per_texel(VkFormat img)
 static const char *
 bcn_stored_name(VkFormat img)
 {
+   switch (img) {
+   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK: return "etc2";
+   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK: return "etc2a1";
+   case VK_FORMAT_EAC_R11_UNORM_BLOCK: return "eac_r11";
+   case VK_FORMAT_EAC_R11_SNORM_BLOCK: return "eac_r11s";
+   case VK_FORMAT_EAC_R11G11_UNORM_BLOCK: return "eac_rg11";
+   case VK_FORMAT_EAC_R11G11_SNORM_BLOCK: return "eac_rg11s";
+   default: break;
+   }
    if (is_astc_6x6(img)) return "astc6x6";
    if (is_astc_8x8(img)) return "astc8x8";
    if (is_astc_hdr_4x4(img)) return "astc4x4hdr";
@@ -839,6 +950,8 @@ size_t
 bcn_upload_size(VkFormat bcn_format, int w, int h)
 {
    VkFormat img = get_format_for_bcn(bcn_format);
+   if (is_etc2_eac(img))
+      return (size_t)((w + 3) / 4) * ((h + 3) / 4) * bcn_etc2_block_bytes(img);
    if (is_astc_6x6(img))
       return (size_t)((w + 5) / 6) * ((h + 5) / 6) * 16;
    if (is_astc_8x8(img))
@@ -968,6 +1081,20 @@ bcn_cache_out_tag(VkFormat image_format)
    if (is_astc_hdr_4x4(image_format))
       return "h4";
    switch (image_format) {
+   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
+      return "e2";
+   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
+      return "e2a";
+   case VK_FORMAT_EAC_R11_UNORM_BLOCK:
+      return "er11";
+   case VK_FORMAT_EAC_R11_SNORM_BLOCK:
+      return "er11s";
+   case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
+      return "erg11";
+   case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
+      return "erg11s";
    case VK_FORMAT_R8G8B8A8_UNORM:
    case VK_FORMAT_R8G8B8A8_SRGB:
       return "rgba8";
@@ -1411,6 +1538,7 @@ decompress_bcn_format(void *srcBuffer,
 
    VkFormat img = get_format_for_bcn(format);
    int astc = is_astc(img) || is_astc_hdr_4x4(img);
+   int etc2 = is_etc2_eac(img);
    int texel_size = get_texel_size_for_format(img);
    int block_size = get_block_size(format);
    int block_x = (w + 3) / 4;
@@ -1422,7 +1550,7 @@ decompress_bcn_format(void *srcBuffer,
    char *src = srcBuffer + offset;
    char *dst = dstBuffer;
 
-   if (wrapper_mark_bcn && !astc) {
+   if (wrapper_mark_bcn && !astc && !etc2) {
       WRAPPER_LOG(bcn, "Filling %dx%d BCn %d texture with custom color", w, h, format);
 
       for (int i = 0; i < h; i++) {
@@ -1519,7 +1647,23 @@ decompress_bcn_format(void *srcBuffer,
    }
 
 
-   if (astc) {
+   if (etc2) {
+      struct bcn_decode_job job = {
+         .src = src,
+         .dst = (uint8_t *)dst,
+         .w = w,
+         .h = h,
+         .block_x = block_x,
+         .block_x_src = block_x_src,
+         .block_y = block_y,
+         .dst_stride = block_x * bcn_etc2_block_bytes(img),
+         .texel_size = 4,
+         .format = format,
+         .for_astc = 0,
+         .for_etc2 = 1,
+      };
+      bcn_decode_dispatch(&job);
+   } else if (astc) {
       int hdr_in = bcn_astc_kind(format) == WRAPPER_ASTC_HDR_RGB;
       uint8_t *texels = malloc((size_t)w * h * (hdr_in ? 8 : 4));
       if (texels) {

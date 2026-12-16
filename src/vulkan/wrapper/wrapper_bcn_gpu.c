@@ -8,9 +8,11 @@
 
 #include "wrapper_bcn_gpu.h"
 #include "wrapper_bcdec.h"
+#include "wrapper_bcn_etc2.h"
 #include "wrapper_astcenc.h"
 #include "wrapper_bcn_decode_spv.h"
 #include "wrapper_bcn_encode_spv.h"
+#include "wrapper_bcn_etc2_spv.h"
 #include "wrapper_astc_encode_spv.h"
 #include "wrapper_astc_hdr_encode_spv.h"
 #include "wrapper_astc_tables.h"
@@ -275,7 +277,7 @@ bcn_transient_image(struct wrapper_command_buffer *wcb, VkFormat format, uint32_
 
 static const char *const bcn_slot_names[BCN_SLOT_COUNT] = {
    "decode", "astc4x4", "astc6x6", "astc8x8", "astc-hdr", "bc1-5-encode", "bc6h-encode",
-   "bc7-encode",
+   "bc7-encode", "etc2",
 };
 
 struct bcn_selftest_buf {
@@ -545,6 +547,10 @@ bcn_build_slot(struct wrapper_device *device, int slot, VkPipeline *out)
    case BCN_SLOT_HDR:
       return bcn_create_pipeline_spec(device, wrapper_astc_hdr_encode_spv,
          sizeof(wrapper_astc_hdr_encode_spv), &device->bcn_astc_hdr_module, out, 0);
+   case BCN_SLOT_ETC2:
+      device->bcn_slot_group[slot] = 8;
+      return bcn_create_pipeline_spec(device, wrapper_bcn_etc2_spv,
+         sizeof(wrapper_bcn_etc2_spv), &device->bcn_etc2_module, out, 255);
    default:
       return bcn_create_pipeline_spec(device, wrapper_bcn_encode_spv,
          sizeof(wrapper_bcn_encode_spv), &device->bcn_encode_module, out,
@@ -605,7 +611,9 @@ bcn_cache_path(struct wrapper_device *device, char *path, size_t size)
                        sizeof(wrapper_astc_encode_spv) * 3u + sizeof(wrapper_astc_hdr_encode_spv) +
                        wrapper_bcn_encode_spv[sizeof(wrapper_bcn_encode_spv) / 8] +
                        wrapper_astc_hdr_encode_spv[sizeof(wrapper_astc_hdr_encode_spv) / 8] +
-                       sizeof(wrapper_astc_fast_spv) * 5u + sizeof(wrapper_astc_fast_sg_spv) * 11u));
+                       sizeof(wrapper_astc_fast_spv) * 5u + sizeof(wrapper_astc_fast_sg_spv) * 11u +
+                       sizeof(wrapper_bcn_etc2_spv) * 13u +
+                       wrapper_bcn_etc2_spv[sizeof(wrapper_bcn_etc2_spv) / 8]));
 }
 
 static pthread_mutex_t bcn_save_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -970,8 +978,8 @@ wrapper_bcn_gpu_prebuild(struct wrapper_device *device)
 {
    static const VkFormat formats[] = {
       VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK,
-      VK_FORMAT_BC4_UNORM_BLOCK, VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC6H_UFLOAT_BLOCK,
-      VK_FORMAT_BC7_UNORM_BLOCK,
+      VK_FORMAT_BC4_UNORM_BLOCK, VK_FORMAT_BC4_SNORM_BLOCK, VK_FORMAT_BC5_UNORM_BLOCK,
+      VK_FORMAT_BC5_SNORM_BLOCK, VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK,
    };
    if (device->physical->emulate_bcn < 2 || !wrapper_bcn_gpu_path() || !device->bcn_bda ||
        !device->bcn_queue)
@@ -980,7 +988,9 @@ wrapper_bcn_gpu_prebuild(struct wrapper_device *device)
    for (uint32_t i = 0; i < ARRAY_SIZE(formats); i++) {
       VkFormat stored = get_format_for_bcn(formats[i]);
       uint32_t astc = bcn_astc_block(stored);
-      if (is_astc_hdr_4x4(stored))
+      if (is_etc2_eac(stored))
+         mask |= 1u << BCN_SLOT_ETC2;
+      else if (is_astc_hdr_4x4(stored))
          mask |= 1u << BCN_SLOT_HDR;
       else if (astc)
          mask |= 1u << (astc == 4 ? BCN_SLOT_ASTC4 : astc == 6 ? BCN_SLOT_ASTC6 : BCN_SLOT_ASTC8);
@@ -1160,6 +1170,35 @@ bcn_selftest(struct wrapper_device *device, VkQueue queue, uint32_t family)
             pc.src_row_pitch = 32;
             pc.src_slice_pitch = 128;
             pc.format = s == BCN_SLOT_HDR ? 4 : 8;
+         } else if (s == BCN_SLOT_ETC2) {
+            /* 4 self-test blocks: BC1 opaque, BC1 punchthrough alpha, BC4 UNORM, BC5 SNORM */
+            static const uint8_t bc1_op[8] = { 0x00, 0xf8, 0x1f, 0x00, 0x78, 0x78, 0x78, 0x78 };
+            static const uint8_t bc1_pt[8] = { 0x1f, 0x00, 0x00, 0xf8, 0xf8, 0xfa, 0x5a, 0x00 };
+            static const uint8_t bc4_un[8] = { 0xe0, 0x20, 0x88, 0xc6, 0x1a, 0xf3, 0x45, 0x29 };
+            static const uint8_t bc5_sn[16] = {
+               0x60, 0xa0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+               0x80, 0x7f, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+            };
+            memcpy(src + 0, bc1_op, 8);
+            memcpy(src + 8, bc1_pt, 8);
+            memcpy(src + 16, bc4_un, 8);
+            memcpy(src + 24, bc5_sn, 16);
+            static const uint32_t fmts[4] = { 0, 0, 4, 7 };
+            static const uint32_t offs[4] = { 0, 8, 16, 24 };
+            static const uint32_t bbs[4]  = { 8, 8, 8, 16 };
+            for (int t = 0; t < 4; t++) {
+               VkDeviceAddress sa = in[s].address + offs[t];
+               VkDeviceAddress da = out[s].address + offs[t];
+               struct bcn_pc q = pc;
+               q.src[0] = (uint32_t)sa; q.src[1] = (uint32_t)(sa >> 32);
+               q.dst[0] = (uint32_t)da; q.dst[1] = (uint32_t)(da >> 32);
+               q.src_row_pitch = bbs[t]; q.src_slice_pitch = bbs[t];
+               q.dst_row_pitch = bbs[t]; q.dst_slice_pitch = bbs[t];
+               q.format = fmts[t];
+               q.flags = 0;
+               bcn_selftest_push(device, cb, device->bcn_pipe[s], &q);
+            }
+            continue;
          } else {
             for (int i = 0; i < 16; i++) {
                src[i * 4] = (uint8_t)(i * 17);
@@ -1301,6 +1340,13 @@ bcn_selftest(struct wrapper_device *device, VkQueue queue, uint32_t family)
                               " decode-bc2=off");
             }
          }
+      } else if (o && s == BCN_SLOT_ETC2) {
+         uint8_t want[40];
+         wrapper_bcn_transcode_bc1_to_etc2_block(in[s].map + 0, want + 0, true);
+         wrapper_bcn_transcode_bc1_to_etc2_block(in[s].map + 8, want + 8, true);
+         wrapper_bcn_transcode_bc4_to_eac_block(in[s].map + 16, want + 16, false);
+         wrapper_bcn_transcode_bc5_to_eac_block(in[s].map + 24, want + 24, true);
+         ok = !memcmp(o, want, 40);
       } else if (o && (s == BCN_SLOT_HDR || s <= BCN_SLOT_ASTC8)) {
          uint32_t w0;
          memcpy(&w0, o, 4);
@@ -1341,7 +1387,7 @@ bcn_selftest(struct wrapper_device *device, VkQueue queue, uint32_t family)
          direct = !memcmp(o + 16, want, 16) && !(force && strstr(force, "direct"));
       }
       const char *tag = s == BCN_SLOT_DECODE ? "decode" : s == BCN_SLOT_HDR ? "hdr" :
-                        s <= BCN_SLOT_ASTC8 ? "astc" : "bc";
+                        s == BCN_SLOT_ETC2 ? "etc2" : s <= BCN_SLOT_ASTC8 ? "astc" : "bc";
       if (force && strstr(force, tag))
          ok = false;
       bool retry = false;
@@ -1465,10 +1511,11 @@ wrapper_bcn_gpu_finish(struct wrapper_device *device)
    for (uint32_t i = 0; i < ARRAY_SIZE(device->bcn_retired); i++)
       if (device->bcn_retired[i])
          device->dispatch_table.DestroyPipeline(d, device->bcn_retired[i], NULL);
-   VkShaderModule modules[6] = { device->bcn_decode_module, device->bcn_encode_module,
+   VkShaderModule modules[7] = { device->bcn_decode_module, device->bcn_encode_module,
                                  device->bcn_astc_module, device->bcn_astc_hdr_module,
-                                 device->bcn_astc_fast_module, device->bcn_astc_fast_sg_module };
-   for (int i = 0; i < 6; i++)
+                                 device->bcn_astc_fast_module, device->bcn_astc_fast_sg_module,
+                                 device->bcn_etc2_module };
+   for (int i = 0; i < 7; i++)
       if (modules[i])
          device->dispatch_table.DestroyShaderModule(d, modules[i], NULL);
    if (device->bcn_gate)
@@ -1903,8 +1950,10 @@ wrapper_bcn_gpu_copy_image_region(struct wrapper_command_buffer *wcb,
     * a uint image): copy them out and store them as an upload of the same
     * blocks would be. */
    int id = bcn_format_id(dst->info.format);
+   VkFormat dst_stored = get_format_for_bcn(dst->info.format);
+   int need_slot = is_etc2_eac(dst_stored) ? BCN_SLOT_ETC2 : BCN_SLOT_DECODE;
    if (id < 0 || dst->info.imageType != VK_IMAGE_TYPE_2D ||
-       !bcn_pipe(device, BCN_SLOT_DECODE, true)) {
+       !bcn_pipe(device, need_slot, true)) {
       static bool logged;
       if (!logged)
          WRAPPER_LOG(error, "BCn: copy into BC format %d stored as %d is not supported",
@@ -2037,16 +2086,85 @@ bcn_gpu_upload_region(struct wrapper_command_buffer *wcb, struct wrapper_image *
    VkFormat stored = get_format_for_bcn(format);
    int id = bcn_format_id(format);
    bool hdr = is_astc_hdr_4x4(stored);
+   bool etc2 = is_etc2_eac(stored);
    bool packed = stored == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
    uint32_t astc = hdr ? 4 : bcn_astc_block(stored);
    bool decoded = stored == get_decode_format_for_bcn(format);
-   if (id < 0 || (!astc && !decoded && !packed) || wi->info.imageType != VK_IMAGE_TYPE_2D)
+   if (id < 0 || (!astc && !etc2 && !decoded && !packed) || wi->info.imageType != VK_IMAGE_TYPE_2D)
       return false;
    uint32_t w = c->imageExtent.width, h = c->imageExtent.height;
    uint32_t m = c->imageSubresource.mipLevel;
    uint32_t lw = MAX2(1u, wi->info.extent.width >> m), lh = MAX2(1u, wi->info.extent.height >> m);
    if (!w || !h)
       return false;
+   /* Single-pass direct GPU transcode: BC1/BC4/BC5 -> ETC2/EAC (4x4 -> 4x4, 1:1).
+    * No intermediate decoded texel buffer, no decode dispatch, no background HQ pass. */
+   if (etc2) {
+      VkPipeline pipe = bcn_pipe(device, BCN_SLOT_ETC2, wait);
+      if (!pipe)
+         return false;
+      uint32_t layers = bcn_layers(wi, &c->imageSubresource);
+      uint32_t bb = bcn_block_bytes(format);
+      uint32_t nbx = (w + 3) / 4, nby = (h + 3) / 4;
+      uint32_t row_len = c->bufferRowLength ? c->bufferRowLength : w;
+      uint32_t img_h = c->bufferImageHeight ? c->bufferImageHeight : h;
+      VkDeviceSize src_row = (VkDeviceSize)((row_len + 3) / 4) * bb;
+      VkDeviceSize src_slice = src_row * ((img_h + 3) / 4);
+      VkDeviceSize tight = (VkDeviceSize)nbx * bb;
+      VkDeviceSize total = tight * nby * layers;
+
+      VkDeviceAddress blocks_addr, out_addr;
+      struct wrapper_buffer *blocks = bcn_transient_buffer(wcb, total, &blocks_addr);
+      struct wrapper_buffer *out = bcn_transient_buffer(wcb, total, &out_addr);
+      if (!blocks || !out)
+         return false;
+
+      bcn_barrier(wcb);
+      for (uint32_t l = 0; l < layers; l++) {
+         if (src_row == tight) {
+            VkBufferCopy bc = { c->bufferOffset + l * src_slice,
+                                (VkDeviceSize)l * tight * nby, tight * nby };
+            device->dispatch_table.CmdCopyBuffer(wcb->dispatch_handle, src,
+                                                 blocks->dispatch_handle, 1, &bc);
+            continue;
+         }
+         for (uint32_t y = 0; y < nby; y++) {
+            VkBufferCopy bc = { c->bufferOffset + l * src_slice + y * src_row,
+                                ((VkDeviceSize)l * nby + y) * tight, tight };
+            device->dispatch_table.CmdCopyBuffer(wcb->dispatch_handle, src,
+                                                 blocks->dispatch_handle, 1, &bc);
+         }
+      }
+
+      struct bcn_pc pc = {
+         .src = { (uint32_t)blocks_addr, (uint32_t)(blocks_addr >> 32) },
+         .dst = { (uint32_t)out_addr, (uint32_t)(out_addr >> 32) },
+         .src_row_pitch = (uint32_t)tight,
+         .src_slice_pitch = (uint32_t)(tight * nby),
+         .dst_row_pitch = (uint32_t)tight,
+         .dst_slice_pitch = (uint32_t)(tight * nby),
+         .blocks_x = nbx,
+         .blocks_y = nby,
+         .format = (uint32_t)id,
+         .flags = 0,
+         .width = w,
+         .height = h,
+      };
+      bcn_dispatch(wcb, pipe, &pc, layers);
+
+      VkBufferImageCopy copy = {
+         .bufferRowLength = nbx * 4,
+         .bufferImageHeight = nby * 4,
+         .imageSubresource = c->imageSubresource,
+         .imageOffset = c->imageOffset,
+         .imageExtent = c->imageExtent,
+      };
+      device->dispatch_table.CmdCopyBufferToImage(wcb->dispatch_handle, out->dispatch_handle,
+                                                  wi->dispatch_handle, layout, 1, &copy);
+      wrapper_bcn_hq_write(device, wi, &copy.imageSubresource, copy.imageOffset,
+                           copy.imageExtent);
+      return true;
+   }
    if (astc && bcn_upload_cached(wcb, wi, wb, layout, c, stored, astc))
       return true;
    VkPipeline decoder = bcn_pipe(device, BCN_SLOT_DECODE, wait);

@@ -1334,6 +1334,7 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    D("  BCn: emulate=%d  ASTC=%s  BC1=%s  transcode=%s  cache=%s  upload=%s\n",
      pdev->emulate_bcn,
      getenv("WRAPPER_ASTC_BLOCK") ? getenv("WRAPPER_ASTC_BLOCK") : "4x4",
+     is_etc2_eac(get_format_for_bcn(VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "etc2" :
      is_astc_6x6(get_format_for_bcn(VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "6x6" :
      is_astc_8x8(get_format_for_bcn(VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "8x8" :
      is_astc_4x4(get_format_for_bcn(VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "4x4" : "decode",
@@ -1497,12 +1498,50 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
             "VK_EXT_texture_compression_astc_hdr";
    }
 
+   /* Probe ETC2/EAC native hardware support for 1:1 4x4 BC1/BC4/BC5 transcoding. */
+   static const VkFormat etc2_probe_fmts[] = {
+      VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
+      VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK,
+      VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK,
+      VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK,
+      VK_FORMAT_EAC_R11_UNORM_BLOCK,
+      VK_FORMAT_EAC_R11_SNORM_BLOCK,
+      VK_FORMAT_EAC_R11G11_UNORM_BLOCK,
+      VK_FORMAT_EAC_R11G11_SNORM_BLOCK,
+   };
+   bool etc2_ok = bcn_policy_etc2() && physical_device->emulate_bcn > 1 &&
+      physical_device->base_supported_features.textureCompressionETC2;
+   for (uint32_t i = 0; etc2_ok && i < ARRAY_SIZE(etc2_probe_fmts); i++) {
+      VkFormatProperties fp = { 0 };
+      physical_device->dispatch_table.GetPhysicalDeviceFormatProperties(
+         physical_device->dispatch_handle, etc2_probe_fmts[i], &fp);
+      if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+         etc2_ok = false;
+   }
+
    wrapper_create_info.enabledExtensionCount = wrapper_enable_extension_count;
    wrapper_create_info.ppEnabledExtensionNames = wrapper_enable_extensions;
    
    pdf = (void *)pCreateInfo->pEnabledFeatures;
    pdf2 = __vk_find_struct((void *)pCreateInfo->pNext,
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+   VkPhysicalDeviceFeatures wrapper_fallback_features = { 0 };
+   if (physical_device->emulate_bcn > 1) {
+      VkPhysicalDeviceFeatures *target_pdf;
+      if (pdf2) {
+         target_pdf = &pdf2->features;
+      } else {
+         if (pdf)
+            wrapper_fallback_features = *pdf;
+         wrapper_create_info.pEnabledFeatures = &wrapper_fallback_features;
+         pdf = &wrapper_fallback_features;
+         target_pdf = &wrapper_fallback_features;
+      }
+      if (etc2_ok)
+         target_pdf->textureCompressionETC2 = VK_TRUE;
+      if (physical_device->base_supported_features.textureCompressionASTC_LDR)
+         target_pdf->textureCompressionASTC_LDR = VK_TRUE;
+   }
             
 #define DISABLE_FEATURE(f) \
 if (pdf && pdf->f) { \
@@ -1786,6 +1825,7 @@ if (pdf2 && pdf2->features.f) { \
    device->bcn_bda = bcn_bda && !used_fallback_create &&
                      device->dispatch_table.GetBufferDeviceAddress;
    bcn_set_astc_hdr(bc6h_hdr && !used_fallback_create);
+   bcn_set_etc2(etc2_ok && !used_fallback_create);
    if (physical_device->emulate_bcn > 1) {
       char storage[512];
       bcn_describe_storage(storage, sizeof(storage));
@@ -6624,9 +6664,23 @@ wrapper_bcn_do_copy_regions(struct wrapper_command_buffer *wcb,
                     const VkBufferImageCopy *pRegions)
 {
    bool gpu = wrapper_bcn_gpu_path();
+   VkFormat stored = get_format_for_bcn(wi->info.format);
+   bool etc2 = is_etc2_eac(stored);
    for (uint32_t i = 0; i < regionCount; i++) {
+      /* Tiny ETC2/EAC uploads (<= 64 blocks, e.g. 32x32 mip tail) transcode
+       * directly on CPU in microseconds, avoiding 2 transient GPU buffers,
+       * compute dispatch, and barriers while preserving identical stored format. */
+      bool etc2_small_cpu = false;
+      if (etc2 && !wb->device_only) {
+         uint64_t blks = (uint64_t)((pRegions[i].imageExtent.width + 3) / 4) *
+                         ((pRegions[i].imageExtent.height + 3) / 4) *
+                         wrapper_bcn_region_slices(&pRegions[i]);
+         if (blks <= 64)
+            etc2_small_cpu = true;
+      }
       /* the GPU path, or a region that has to be merged into whole ASTC blocks */
-      if ((gpu || wb->device_only || wrapper_bcn_gpu_misaligned(wi, &pRegions[i])) &&
+      if (!etc2_small_cpu &&
+          (gpu || wb->device_only || wrapper_bcn_gpu_misaligned(wi, &pRegions[i])) &&
           wrapper_bcn_gpu_upload(wcb, wi, wb, dstLayout, 1, &pRegions[i]))
          continue;
       wrapper_bcn_hq_write(device, wi, &pRegions[i].imageSubresource, pRegions[i].imageOffset,
