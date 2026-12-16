@@ -4,7 +4,7 @@
 #include "wrapper_private.h"
 
 VkFormat
-get_format_for_bcn(VkFormat bcn_format);
+get_format_for_bcn(struct wrapper_physical_device *pdev, VkFormat bcn_format);
 
 /* 4x4-class formats are stored decoded from now on (the 4x4 encoder is unusable) */
 void
@@ -40,8 +40,12 @@ bcn_etc2_block_bytes(VkFormat format);
 int
 bcn_policy_etc2(void);
 
-void
-bcn_set_etc2(int on);
+VkFormat
+bcn_image_format(struct wrapper_physical_device *pdev, VkFormat format, VkImageCreateFlags flags);
+
+VkResult
+bcn_substitute_view_formats(struct wrapper_physical_device *pdev, VkImageCreateFlags flags,
+                            const void **chain, void **storage);
 
 const char *
 bcn_policy_desc(void);
@@ -59,13 +63,13 @@ int
 bcn_scan_shader(const uint32_t *code, size_t size);
 
 void
-bcn_describe_storage(char *buf, size_t size);
+bcn_describe_storage(struct wrapper_physical_device *pdev, char *buf, size_t size);
 
 void
-bcn_view_swizzle(VkFormat bcn_format, VkComponentMapping *m);
+bcn_view_swizzle(VkFormat bcn_format, VkFormat stored, VkComponentMapping *m);
 
 size_t
-bcn_upload_size(VkFormat bcn_format, int w, int h);
+bcn_upload_size(VkFormat img, int w, int h);
 
 int
 get_texel_size_for_format(VkFormat format);
@@ -97,7 +101,7 @@ bcn_upload_enabled(void);
 
 void
 bcn_cache_note_source(void *srcBuffer, int w, int h, int src_w,
-                      VkFormat format, int offset);
+                      VkFormat format, VkFormat img, int offset);
 
 float
 wrapper_bcn_bc7_mse(const uint8_t blk[16], const uint8_t rgba[64]);
@@ -110,16 +114,11 @@ wrapper_bcn_decode_for_astc(const void *blocks, int w, int h, int block_x_src, V
                             void *out);
 
 int
-wrapper_bcn_astc_encode_cpu(const void *blocks, int w, int h, VkFormat format, uint8_t *out,
-                            size_t len, unsigned threads, float quality);
+wrapper_bcn_astc_encode_cpu(const void *blocks, int w, int h, VkFormat format, VkFormat img,
+                            uint8_t *out, size_t len, unsigned threads, float quality);
 
 void
-decompress_bcn_format(void *srcBuffer,
-                      void *dstBuffer,
-                      int w,
-                      int h,
-                      int src_w,
-                      VkFormat format,
-                      int offset);
+decompress_bcn_format(void *srcBuffer, void *dstBuffer, int w, int h, int src_w,
+                      VkFormat format, VkFormat img, int offset);
 
 #endif

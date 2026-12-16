@@ -1,0 +1,96 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+/*
+ * Lean single-pass MIT GPU compute transcoder: BC4/BC5 -> EAC R11/RG11.
+ *   format 4: BC4_UNORM -> EAC_R11_UNORM (8 B -> 8 B)
+ *   format 5: BC4_SNORM -> EAC_R11_SNORM (8 B -> 8 B)
+ *   format 6: BC5_UNORM -> EAC_R11G11_UNORM (16 B -> 16 B)
+ *   format 7: BC5_SNORM -> EAC_R11G11_SNORM (16 B -> 16 B)
+ * Zero array copies: 8x3-bit palette map packed in one uint (map24).
+ *
+ * Copyright 2026 Amphora Contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OutWords
+{
+   uint w[];
+};
+
+layout(push_constant) uniform PC
+{
+   uvec2 src;
+   uvec2 dst;
+   uint src_row_pitch;
+   uint src_slice_pitch;
+   uint dst_row_pitch;
+   uint dst_slice_pitch;
+   uint blocks_x;
+   uint blocks_y;
+   uint format;
+   uint flags;
+   uint width;
+   uint height;
+   uvec2 table;
+} pc;
+
+void main()
+{
+   uvec3 p = gl_GlobalInvocationID;
+   if (p.x >= pc.blocks_x || p.y >= pc.blocks_y)
+      return;
+   uint f = pc.format;
+   uint channels = f >= 6u ? 2u : 1u;
+   uint src = (p.z * pc.src_slice_pitch + p.y * pc.src_row_pitch) / 4u + p.x * 2u * channels;
+   uint dst = (p.z * pc.dst_slice_pitch + p.y * pc.dst_row_pitch) / 4u + p.x * 2u * channels;
+   Words r = Words(pc.src), tbl = Words(pc.table);
+   OutWords w = OutWords(pc.dst);
+   [[dont_unroll]] for (uint c = 0; c < channels; c++, src += 2u, dst += 2u) {
+      uint x = r.w[src], y = r.w[src + 1];
+      uint a = (x >> 16) | (y << 16), b = y >> 8;
+      uint mask = 0;
+      for (uint i = 0; i < 16; i++)
+         mask |= 1u << (((i < 8u ? a : b) >> (3u * (i & 7u))) & 7u);
+      uint key = x & 65535u;
+      uint sign = f & 1u;
+      uint zero = sign * 128u;
+      int u = max(int((key & 255u) ^ zero) - int(zero), -127),
+          v = max(int((key >> 8) ^ zero) - int(zero), -127);
+      int A = u + 127 * int(sign), B = v + 127 * int(sign);
+      // Triangular endpoint pairs. Six-level ramps also key on the two extremes.
+      uint index = sign * 164224u;
+      if (A > B)
+         index += uint(A * (A - 1) / 2 + B);
+      else
+         index += 32640u + uint(B * (B + 1) / 2 + A) * 4u + (mask >> 6);
+      if (bitCount(mask) == 1) {
+         int k = findLSB(mask), D = u > v ? 7 : 5;
+         int i = k < 2 ? k * D : k - 1;
+         int den = D * (sign == 0u ? 255 : 127);
+         int lim = sign == 0u ? 2047 : 1023;
+         int value = ((D - i) * u + i * v) * lim;
+         int target = (abs(value) + den / 2) / den;
+         if (value < 0)
+            target = -target;
+         if (D == 5 && k >= 6)
+            target = k == 7 ? lim : -int(sign) * 1023;
+         index = 328448u + sign * 2048u + uint(target + 1023 * int(sign));
+      }
+      index *= 2u;
+      uint h = tbl.w[index], m = tbl.w[index + 1];
+      // Read BC indices in column order and shift into the big-endian EAC stream.
+      uint hi = 0u, lo = 0u;
+      [[dont_unroll]] for (uint i = 0; i < 16; i++) {
+         uint k = (((i & 2u) == 0u ? a : b) >> (3u * ((i >> 2) + 4u * (i & 1u)))) & 7u;
+         hi = (hi << 3) | (lo >> 29);
+         lo = (lo << 3) | ((m >> (3u * k)) & 7u);
+      }
+      w.w[dst] = h | ((hi & 255u) << 24) | ((hi & 65280u) << 8);
+      w.w[dst + 1] = (lo >> 24) | ((lo >> 8) & 65280u) | ((lo & 65280u) << 8) | (lo << 24);
+   }
+}

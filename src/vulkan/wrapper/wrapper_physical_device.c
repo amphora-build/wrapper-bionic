@@ -14,6 +14,7 @@
 #include "vk_util.h"
 #include "wsi_common.h"
 #include "util/os_misc.h"
+#include "util/ralloc.h"
 #include "util/u_debug.h"
 
 static uint32_t
@@ -242,18 +243,53 @@ wrapper_probe_native_bcn(struct wrapper_physical_device *pdevice)
             &ifp) == VK_SUCCESS;
       if (ok)
          pdevice->native_bcn_mask |= bit;
-      char *list = ok ? native : emulated;
-      size_t len = strlen(list);
-      snprintf(list + len, sizeof(native) - len, "%s%d", len ? "," : "", f);
-      len = strlen(features);
+      size_t len = strlen(features);
       snprintf(features + len, sizeof(features) - len, "%s%d=0x%x", len ? " " : "", f,
                props.optimalTilingFeatures);
    }
 
+   /* Each pair shares a view compatibility class. */
+   for (unsigned bit = 0; bit < 16; bit += 2) {
+      uint32_t pair = 3u << bit;
+      if ((pdevice->native_bcn_mask & pair) != pair)
+         pdevice->native_bcn_mask &= ~pair;
+   }
+   for (VkFormat f = VK_FORMAT_BC1_RGB_UNORM_BLOCK; f <= VK_FORMAT_BC7_SRGB_BLOCK; f++) {
+      char *list = bcn_is_native(pdevice, f) ? native : emulated;
+      size_t len = strlen(list);
+      snprintf(list + len, sizeof(native) - len, "%s%d", len ? "," : "", f);
+   }
    WRAPPER_LOG(info, "BCn auto: native formats [%s], emulated [%s]", native, emulated);
    wrapper_diag_append("[BCN] auto: native formats [%s], emulated [%s]\n",
                        native, emulated);
    wrapper_diag_append("[BCN] optimal tiling features: %s\n", features);
+}
+
+static const VkFormatFeatureFlags bcn_features =
+   VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+   VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+
+static bool
+wrapper_probe_etc2(struct wrapper_physical_device *pdev)
+{
+   if (pdev->emulate_bcn <= 1 || !pdev->base_supported_features.textureCompressionETC2 ||
+       !bcn_policy_etc2())
+      return false;
+
+   for (VkFormat f = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK; f <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK; f++) {
+      if (!is_etc2_eac(f))
+         continue;
+      VkFormatProperties props;
+      VkImageFormatProperties limits;
+      pdev->dispatch_table.GetPhysicalDeviceFormatProperties(pdev->dispatch_handle, f, &props);
+      if ((props.optimalTilingFeatures & bcn_features) != bcn_features ||
+          pdev->dispatch_table.GetPhysicalDeviceImageFormatProperties(
+             pdev->dispatch_handle, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &limits) != VK_SUCCESS)
+         return false;
+   }
+   return true;
 }
 
 VkResult enumerate_physical_device(struct vk_instance *_instance)
@@ -685,6 +721,7 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       pdevice->emulate_bcn = wrapper_emulate_bcn;
       if (wrapper_emulate_bcn == 3)
          wrapper_probe_native_bcn(pdevice);
+      pdevice->etc2_ok = wrapper_probe_etc2(pdevice);
 
       if (wrapper_dmaheap_cached == -1)
          wrapper_dmaheap_cached = getenv("WRAPPER_DMAHEAP_CACHED") && atoi(getenv("WRAPPER_DMAHEAP_CACHED"));
@@ -1153,267 +1190,142 @@ wrapper_diag_bcn_answer(int slot, const char *what, VkFormat format)
    wrapper_diag_append("[FMT] %s fmt=%d answered by BCn emulation\n", what, format);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice physicalDevice,
-	                                           VkFormat format,
-	                                           VkImageType type,
-	                                           VkImageTiling tiling,
-	                                           VkImageUsageFlags usage,
-	                                           VkImageCreateFlags flags,
-	                                           VkImageFormatProperties *pImageFormatProperties)
+static bool
+bcn_advertise_only(struct wrapper_physical_device *pdev, VkFormat format)
 {
-   VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
-  
-   switch(format) {
-   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:                                    
-   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-   case VK_FORMAT_BC2_UNORM_BLOCK:
-   case VK_FORMAT_BC2_SRGB_BLOCK:
-   case VK_FORMAT_BC3_UNORM_BLOCK:
-   case VK_FORMAT_BC3_SRGB_BLOCK:
-   case VK_FORMAT_BC4_UNORM_BLOCK:
-   case VK_FORMAT_BC4_SNORM_BLOCK:
-   case VK_FORMAT_BC5_UNORM_BLOCK:
-   case VK_FORMAT_BC5_SNORM_BLOCK:
-   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
-   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
-   case VK_FORMAT_BC7_UNORM_BLOCK:
-   case VK_FORMAT_BC7_SRGB_BLOCK:
-      if (bcn_is_native(pdevice, format))
-         break;
-             
-      if (pdevice->emulate_bcn < 1)
-         break;
+   return pdev->emulate_bcn == 1 && format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK &&
+          format <= VK_FORMAT_BC7_SRGB_BLOCK;
+}
 
-      if (pdevice->emulate_bcn > 1 && tiling != VK_IMAGE_TILING_OPTIMAL)
-         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-      
-      if (type & VK_IMAGE_TYPE_1D) {
-         pImageFormatProperties->maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension1D;
-         pImageFormatProperties->maxExtent.height = 1;
-         pImageFormatProperties->maxExtent.depth = 1;
-      }
-      if (type & VK_IMAGE_TYPE_2D) {
-         if (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) {
-            pImageFormatProperties->maxExtent.width = pdevice->properties2.properties.limits.maxImageDimensionCube;
-            pImageFormatProperties->maxExtent.height = pdevice->properties2.properties.limits.maxImageDimensionCube;
-         }
-         else {
-            pImageFormatProperties->maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension2D;
-            pImageFormatProperties->maxExtent.height = pdevice->properties2.properties.limits.maxImageDimension2D;
-         }
-         pImageFormatProperties->maxExtent.depth = 1;
-      }
-      if (type & VK_IMAGE_TYPE_3D) {
-         pImageFormatProperties->maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension3D;
-         pImageFormatProperties->maxExtent.height = pdevice->properties2.properties.limits.maxImageDimension3D;
-         pImageFormatProperties->maxExtent.depth = pdevice->properties2.properties.limits.maxImageDimension3D;
-      }
-      if (tiling & VK_IMAGE_TILING_LINEAR ||
-             tiling & VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-             flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
-             pImageFormatProperties->maxMipLevels = 1;
-      else 
-         pImageFormatProperties->maxMipLevels = log2(
-            pImageFormatProperties->maxExtent.width > pImageFormatProperties->maxExtent.height ? pImageFormatProperties->maxExtent.width :  pImageFormatProperties->maxExtent.height 	
-         );
-    
-      if (tiling & VK_IMAGE_TILING_LINEAR ||
-            ((tiling & VK_IMAGE_TILING_OPTIMAL) && type & VK_IMAGE_TYPE_3D))
-         pImageFormatProperties->maxArrayLayers = 1;
-      else
-         pImageFormatProperties->maxArrayLayers = pdevice->properties2.properties.limits.maxImageArrayLayers;
-      // We do not handle any case here for now
-      pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;      
-      pImageFormatProperties->maxResourceSize = 562949953421312;
-      wrapper_diag_bcn_answer(0, "ImageFormatProperties", format);
+static VkResult
+bcn_image_properties(struct wrapper_physical_device *pdev, VkPhysicalDeviceImageFormatInfo2 info,
+                     VkImageFormatProperties *out, VkImageFormatProperties2 *out2)
+{
+   *out = (VkImageFormatProperties){ 0 };
+   if (info.tiling != VK_IMAGE_TILING_OPTIMAL)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   /* Mode 1 advertises hidden native BC support without changing storage. */
+   if (bcn_advertise_only(pdev, info.format)) {
+      const VkPhysicalDeviceLimits *limits = &pdev->properties2.properties.limits;
+      uint32_t dim = info.type == VK_IMAGE_TYPE_1D ? limits->maxImageDimension1D :
+                     info.type == VK_IMAGE_TYPE_3D ? limits->maxImageDimension3D :
+                     info.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT ?
+                        limits->maxImageDimensionCube : limits->maxImageDimension2D;
+      out->maxExtent = (VkExtent3D){ dim, info.type == VK_IMAGE_TYPE_1D ? 1 : dim,
+                                    info.type == VK_IMAGE_TYPE_3D ? dim : 1 };
+      out->maxMipLevels = info.flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT ?
+         1 : 1 + util_logbase2(dim);
+      out->maxArrayLayers = info.type == VK_IMAGE_TYPE_3D ? 1 : limits->maxImageArrayLayers;
+      out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      out->maxResourceSize = 1ull << 49;
       return VK_SUCCESS;
-   default:
-      break;
    }
-  
-   return pdevice->dispatch_table.GetPhysicalDeviceImageFormatProperties(pdevice->dispatch_handle, 
-      format, type, tiling, usage, flags, pImageFormatProperties);  
-}	                                           
+
+   const VkImageUsageFlags supported = VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   if ((info.usage & ~supported) && !(info.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   info.format = bcn_image_format(pdev, info.format, info.flags);
+   void *storage = NULL;
+   VkResult res = bcn_substitute_view_formats(pdev, info.flags, &info.pNext, &storage);
+   if (res == VK_SUCCESS) {
+      if (out2)
+         res = pdev->dispatch_table.GetPhysicalDeviceImageFormatProperties2(
+            pdev->dispatch_handle, &info, out2);
+      else
+         res = pdev->dispatch_table.GetPhysicalDeviceImageFormatProperties(
+            pdev->dispatch_handle, info.format, info.type, info.tiling, info.usage, info.flags, out);
+   }
+   ralloc_free(storage);
+   if (res == VK_SUCCESS) {
+      out->sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+      if (!out->sampleCounts)
+         res = VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+   if (res != VK_SUCCESS)
+      *out = (VkImageFormatProperties){ 0 };
+   return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format,
+                                              VkImageType type, VkImageTiling tiling,
+                                              VkImageUsageFlags usage, VkImageCreateFlags flags,
+                                              VkImageFormatProperties *out)
+{
+   VK_FROM_HANDLE(wrapper_physical_device, pdev, physicalDevice);
+   if (!is_emulated_bcn(pdev, format) && !bcn_advertise_only(pdev, format))
+      return pdev->dispatch_table.GetPhysicalDeviceImageFormatProperties(
+         pdev->dispatch_handle, format, type, tiling, usage, flags, out);
+
+   wrapper_diag_bcn_answer(0, "ImageFormatProperties", format);
+   VkPhysicalDeviceImageFormatInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .format = format, .type = type, .tiling = tiling, .usage = usage, .flags = flags,
+   };
+   return bcn_image_properties(pdev, info, out, NULL);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
-                                                const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
-                                                VkImageFormatProperties2* pImageFormatProperties)
+                                               const VkPhysicalDeviceImageFormatInfo2 *info,
+                                               VkImageFormatProperties2 *out)
 {
-   VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
-  
-   switch(pImageFormatInfo->format) {
-   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:                                    
-   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-   case VK_FORMAT_BC2_UNORM_BLOCK:
-   case VK_FORMAT_BC2_SRGB_BLOCK:
-   case VK_FORMAT_BC3_UNORM_BLOCK:
-   case VK_FORMAT_BC3_SRGB_BLOCK:
-   case VK_FORMAT_BC4_UNORM_BLOCK:
-   case VK_FORMAT_BC4_SNORM_BLOCK:
-   case VK_FORMAT_BC5_UNORM_BLOCK:
-   case VK_FORMAT_BC5_SNORM_BLOCK:
-   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
-   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
-   case VK_FORMAT_BC7_UNORM_BLOCK:
-   case VK_FORMAT_BC7_SRGB_BLOCK:
-      if (bcn_is_native(pdevice, pImageFormatInfo->format))
-         break;
-         
-      if (pdevice->emulate_bcn < 1)
-         break;
+   VK_FROM_HANDLE(wrapper_physical_device, pdev, physicalDevice);
+   if (!is_emulated_bcn(pdev, info->format) && !bcn_advertise_only(pdev, info->format))
+      return pdev->dispatch_table.GetPhysicalDeviceImageFormatProperties2(
+         pdev->dispatch_handle, info, out);
 
-      if (pdevice->emulate_bcn > 1 && pImageFormatInfo->tiling != VK_IMAGE_TILING_OPTIMAL)
-         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-      
-      if (pImageFormatInfo->type & VK_IMAGE_TYPE_1D) {
-         pImageFormatProperties->imageFormatProperties.maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension1D;
-         pImageFormatProperties->imageFormatProperties.maxExtent.height = 1;
-         pImageFormatProperties->imageFormatProperties.maxExtent.depth = 1;
-      }
-      if (pImageFormatInfo->type & VK_IMAGE_TYPE_2D) {
-         if (pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) {
-            pImageFormatProperties->imageFormatProperties.maxExtent.width = pdevice->properties2.properties.limits.maxImageDimensionCube;
-            pImageFormatProperties->imageFormatProperties.maxExtent.height = pdevice->properties2.properties.limits.maxImageDimensionCube;
-         }
-         else {
-            pImageFormatProperties->imageFormatProperties.maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension2D;
-            pImageFormatProperties->imageFormatProperties.maxExtent.height = pdevice->properties2.properties.limits.maxImageDimension2D;
-         }
-         pImageFormatProperties->imageFormatProperties.maxExtent.depth = 1;
-      }
-      if (pImageFormatInfo->type & VK_IMAGE_TYPE_3D) {
-         pImageFormatProperties->imageFormatProperties.maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension3D;
-         pImageFormatProperties->imageFormatProperties.maxExtent.height = pdevice->properties2.properties.limits.maxImageDimension3D;
-         pImageFormatProperties->imageFormatProperties.maxExtent.depth = pdevice->properties2.properties.limits.maxImageDimension3D;
-      }
-      // We do not handle the case where vkPhysicalDeviceImageFormatInfo pNext has
-      // a handleType which does not require mipMaps
-      if (pImageFormatInfo->tiling & VK_IMAGE_TILING_LINEAR ||
-             pImageFormatInfo->tiling & VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-             pImageFormatInfo->flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
-             pImageFormatProperties->imageFormatProperties.maxMipLevels = 1;
-      else 
-         pImageFormatProperties->imageFormatProperties.maxMipLevels = log2(
-            pImageFormatProperties->imageFormatProperties.maxExtent.width > pImageFormatProperties->imageFormatProperties.maxExtent.height ? pImageFormatProperties->imageFormatProperties.maxExtent.width :  pImageFormatProperties->imageFormatProperties.maxExtent.height 	
-         );
-    
-      if (pImageFormatInfo->tiling & VK_IMAGE_TILING_LINEAR ||
-            ((pImageFormatInfo->tiling & VK_IMAGE_TILING_OPTIMAL) && pImageFormatInfo->type & VK_IMAGE_TYPE_3D))
-         pImageFormatProperties->imageFormatProperties.maxArrayLayers = 1;
-      else
-         pImageFormatProperties->imageFormatProperties.maxArrayLayers = pdevice->properties2.properties.limits.maxImageArrayLayers;
-      // We do not handle any case here for now
-      pImageFormatProperties->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;      
-      pImageFormatProperties->imageFormatProperties.maxResourceSize = 562949953421312;
-      wrapper_diag_bcn_answer(1, "ImageFormatProperties2", pImageFormatInfo->format);
-      return VK_SUCCESS;
-   default:
-      break;
-   }
-  
-   return pdevice->dispatch_table.GetPhysicalDeviceImageFormatProperties2(pdevice->dispatch_handle,
-      pImageFormatInfo, pImageFormatProperties);
+   wrapper_diag_bcn_answer(1, "ImageFormatProperties2", info->format);
+   return bcn_image_properties(pdev, *info, &out->imageFormatProperties, out);
+}
+
+static void
+bcn_filter_properties(struct wrapper_physical_device *pdev, VkFormat format,
+                      VkFormatProperties *out)
+{
+   VkFormatFeatureFlags mask = bcn_features | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+   if (!bcn_advertise_only(pdev, format))
+      mask &= out->optimalTilingFeatures;
+   *out = (VkFormatProperties){ .optimalTilingFeatures = mask };
 }
 
 VKAPI_ATTR void VKAPI_CALL
-wrapper_GetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice,
-                                            VkFormat format,
-                                            VkFormatProperties* pFormatProperties)
+wrapper_GetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format,
+                                          VkFormatProperties *out)
 {
-   VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
-   
-   switch (format) {
-   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
-   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-   case VK_FORMAT_BC2_UNORM_BLOCK:
-   case VK_FORMAT_BC2_SRGB_BLOCK:
-   case VK_FORMAT_BC3_UNORM_BLOCK:
-   case VK_FORMAT_BC3_SRGB_BLOCK:
-   case VK_FORMAT_BC4_UNORM_BLOCK:
-   case VK_FORMAT_BC4_SNORM_BLOCK:
-   case VK_FORMAT_BC5_UNORM_BLOCK:
-   case VK_FORMAT_BC5_SNORM_BLOCK:
-   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
-   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
-   case VK_FORMAT_BC7_UNORM_BLOCK:
-   case VK_FORMAT_BC7_SRGB_BLOCK:
-      if (bcn_is_native(pdevice, format))
-         break;
-         
-      if (pdevice->emulate_bcn > 0) {
-         memset(pFormatProperties, 0, sizeof(*pFormatProperties));
-         pFormatProperties->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-         wrapper_diag_bcn_answer(2, "FormatProperties", format);
-         return;
-      }
-      break;
-   default:
-      break;   
+   VK_FROM_HANDLE(wrapper_physical_device, pdev, physicalDevice);
+   bool emulated = is_emulated_bcn(pdev, format);
+   VkFormat stored = emulated ? get_format_for_bcn(pdev, format) : format;
+   pdev->dispatch_table.GetPhysicalDeviceFormatProperties(pdev->dispatch_handle, stored, out);
+   if (emulated || bcn_advertise_only(pdev, format)) {
+      wrapper_diag_bcn_answer(2, "FormatProperties", format);
+      bcn_filter_properties(pdev, format, out);
    }
-   
-   pdevice->dispatch_table.GetPhysicalDeviceFormatProperties(pdevice->dispatch_handle,
-      format, pFormatProperties);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-wrapper_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
-                                           VkFormat format,
-                                           VkFormatProperties2* pFormatProperties)
+wrapper_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format,
+                                           VkFormatProperties2 *out)
 {
-   VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
+   VK_FROM_HANDLE(wrapper_physical_device, pdev, physicalDevice);
+   bool emulated = is_emulated_bcn(pdev, format);
+   VkFormat stored = emulated ? get_format_for_bcn(pdev, format) : format;
+   pdev->dispatch_table.GetPhysicalDeviceFormatProperties2(pdev->dispatch_handle, stored, out);
+   if (pdev->properties2.properties.apiVersion < VK_API_VERSION_1_3 &&
+       !pdev->base_supported_extensions.KHR_format_feature_flags2)
+      wrapper_format_properties3_from_legacy(pdev, stored, out);
 
-   pdevice->dispatch_table.GetPhysicalDeviceFormatProperties2(pdevice->dispatch_handle,
-      format, pFormatProperties);
-   if (pdevice->properties2.properties.apiVersion < VK_API_VERSION_1_3 &&
-       !pdevice->base_supported_extensions.KHR_format_feature_flags2)
-      wrapper_format_properties3_from_legacy(pdevice, format, pFormatProperties);
-
-   switch (format) {
-   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
-   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-   case VK_FORMAT_BC2_UNORM_BLOCK:
-   case VK_FORMAT_BC2_SRGB_BLOCK:
-   case VK_FORMAT_BC3_UNORM_BLOCK:
-   case VK_FORMAT_BC3_SRGB_BLOCK:
-   case VK_FORMAT_BC4_UNORM_BLOCK:
-   case VK_FORMAT_BC4_SNORM_BLOCK:
-   case VK_FORMAT_BC5_UNORM_BLOCK:
-   case VK_FORMAT_BC5_SNORM_BLOCK:
-   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
-   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
-   case VK_FORMAT_BC7_UNORM_BLOCK:
-   case VK_FORMAT_BC7_SRGB_BLOCK:
-      if (bcn_is_native(pdevice, format))
-         break;
-
-      if (pdevice->emulate_bcn > 0) {
-         VkFormatFeatureFlags bc = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-         pFormatProperties->formatProperties.optimalTilingFeatures |= bc;
-         wrapper_diag_bcn_answer(3, "FormatProperties2", format);
-
-         VkBaseOutStructure *s = (VkBaseOutStructure *)pFormatProperties->pNext;
-         while (s) {
-            if (s->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3)
-               ((VkFormatProperties3 *)s)->optimalTilingFeatures |= bc;
-            s = s->pNext;
-         }
+   if (emulated || bcn_advertise_only(pdev, format)) {
+      wrapper_diag_bcn_answer(3, "FormatProperties2", format);
+      bcn_filter_properties(pdev, format, &out->formatProperties);
+      VkFormatProperties3 *props3 = vk_find_struct(out->pNext, FORMAT_PROPERTIES_3);
+      if (props3) {
+         props3->optimalTilingFeatures = out->formatProperties.optimalTilingFeatures;
+         props3->linearTilingFeatures = props3->bufferFeatures = 0;
       }
-      break;
-   default:
-      break;
    }
 }
 

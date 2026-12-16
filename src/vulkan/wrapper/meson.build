@@ -114,6 +114,22 @@ libwrapper_astcenc = static_library(
   override_options: ['cpp_std=c++17', 'werror=false'],
 )
 
+gen_bcn_etc2_lut = executable(
+  'gen_bcn_etc2_lut', 'gen_bcn_etc2_lut.c',
+  native: true,
+  dependencies: [
+    dependency('threads', native: true),
+    meson.get_compiler('c', native: true).find_library('m', required: false),
+  ],
+  override_options: ['optimization=3'],
+)
+
+bcn_etc2_lut = custom_target(
+  'bcn_etc2_lut',
+  output: 'wrapper_bcn_etc2_lut.c',
+  command: [gen_bcn_etc2_lut, '@OUTPUT@'],
+)
+
 wrapper_files = files(
   'wrapper_device.c',
   'wrapper_core13.c',
@@ -150,7 +166,7 @@ wrapper_sym = files('wrapper.sym')
 
 libvulkan_wrapper = shared_library(
   'vulkan_wrapper',
-  [wrapper_entrypoints, wrapper_trampolines, wrapper_features, wrapper_files],
+  [wrapper_entrypoints, wrapper_trampolines, wrapper_features, wrapper_files, bcn_etc2_lut],
   include_directories: [
     inc_include,
     inc_src,

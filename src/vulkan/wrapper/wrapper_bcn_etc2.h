@@ -15,6 +15,8 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
+#include "wrapper_bcn_etc2_lut.h"
+
 void
 wrapper_bcn_transcode_bc1_to_etc2_block(const uint8_t bc[8], uint8_t out[8],
                                         bool punchthrough);

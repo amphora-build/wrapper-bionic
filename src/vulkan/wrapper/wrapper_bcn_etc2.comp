@@ -3,29 +3,27 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_control_flow_attributes : require
 /*
- * Single-pass clean-room MIT GPU compute transcoder:
- *   format 0: BC1_RGBA -> ETC2_R8G8B8A1  (8 B -> 8 B, exact 1-bit alpha)
- *   format 1: BC1_RGB  -> ETC2_R8G8B8    (8 B -> 8 B, opaque)
- *   format 4: BC4_UNORM -> EAC_R11_UNORM (8 B -> 8 B, 11-bit)
- *   format 5: BC4_SNORM -> EAC_R11_SNORM (8 B -> 8 B, 11-bit signed)
- *   format 6: BC5_UNORM -> EAC_R11G11_UNORM (16 B -> 16 B, 11-bit)
- *   format 7: BC5_SNORM -> EAC_R11G11_SNORM (16 B -> 16 B, 11-bit signed)
- *
- * One invocation per 4x4 block. Pure 32-bit integer arithmetic (no int64).
- * Reads BC blocks directly from pc.src and writes ETC2/EAC blocks directly
- * to pc.dst without an intermediate unpacked texel buffer.
+ * Lean single-pass MIT GPU compute transcoder: BC1 -> ETC2 R8G8B8 / R8G8B8A1.
+ *   format 0: BC1_RGBA -> ETC2_R8G8B8A1 (exact 1-bit punchthrough alpha)
+ *   format 1: BC1_RGB  -> ETC2_R8G8B8   (opaque)
+ * Uses 4-color histograms (uvec4) and packed 8-bit palette->selector maps:
+ * zero per-pixel arrays, minimal SPIR-V footprint and fast driver compile.
  *
  * Copyright 2026 Amphora Contributors
  * SPDX-License-Identifier: MIT
  */
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-layout(constant_id = 0) const uint FORMAT = 255u;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OutWords { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Pairs { uvec2 w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OutWords
+{
+   uvec2 w[];
+};
 
-layout(push_constant) uniform PC {
+layout(push_constant) uniform PC
+{
    uvec2 src;
    uvec2 dst;
    uint src_row_pitch;
@@ -36,883 +34,182 @@ layout(push_constant) uniform PC {
    uint blocks_y;
    uint format;
    uint flags;
+   uint width;
+   uint height;
+   uvec2 table;
 } pc;
-
-const int eac_mod_table[16 * 8] = int[](
-    -3,  -6,  -9, -15,  2,  5,  8, 14,
-    -3,  -7, -10, -13,  2,  6,  9, 12,
-    -2,  -5,  -8, -13,  1,  4,  7, 12,
-    -2,  -4,  -6, -13,  1,  3,  5, 12,
-    -3,  -6,  -8, -12,  2,  5,  7, 11,
-    -3,  -7,  -9, -11,  2,  6,  8, 10,
-    -4,  -7,  -8, -11,  3,  6,  7, 10,
-    -3,  -5,  -8, -11,  2,  4,  7, 10,
-    -2,  -6,  -8, -10,  1,  5,  7,  9,
-    -2,  -5,  -8, -10,  1,  4,  7,  9,
-    -2,  -4,  -8, -10,  1,  3,  7,  9,
-    -2,  -5,  -7, -10,  1,  4,  6,  9,
-    -3,  -4,  -7, -10,  2,  3,  6,  9,
-    -1,  -2,  -3, -10,  0,  1,  2,  9,
-    -4,  -6,  -8,  -9,  3,  5,  7,  8,
-    -3,  -5,  -7,  -9,  2,  4,  6,  8
-);
-
-const int eac_mod_min[16] = int[](
-   -15, -13, -13, -13, -12, -11, -11, -11,
-   -10, -10, -10, -10, -10, -10,  -9,  -9
-);
-
-const int eac_mod_max[16] = int[](
-   14, 12, 12, 12, 11, 10, 10, 10,
-    9,  9,  9,  9,  9,  9,  8,  8
-);
-
-const int etc_mod_opaque[8 * 4] = int[](
-    2,   8,  -2,   -8,
-    5,  17,  -5,  -17,
-    9,  29,  -9,  -29,
-   13,  42, -13,  -42,
-   18,  60, -18,  -60,
-   24,  80, -24,  -80,
-   33, 106, -33, -106,
-   47, 183, -47, -183
-);
-
-const int etc_mod_punch[8 * 4] = int[](
-   0,   8, 0,   -8,
-   0,  17, 0,  -17,
-   0,  29, 0,  -29,
-   0,  42, 0,  -42,
-   0,  60, 0,  -60,
-   0,  80, 0,  -80,
-   0, 106, 0, -106,
-   0, 183, 0, -183
-);
-
-const int etc2_dist[8] = int[]( 3, 6, 11, 16, 23, 32, 41, 64 );
-
-int div_round(int num, int den)
-{
-   return num >= 0 ? (num + (den >> 1)) / den : -((-num + (den >> 1)) / den);
-}
-
-uint bswap32(uint v)
-{
-   return ((v & 0xffu) << 24) | ((v & 0xff00u) << 8) |
-          ((v >> 8) & 0xff00u) | ((v >> 24) & 0xffu);
-}
-
-/* =========================================================================
- * BC4 -> EAC R11 (UNORM / SNORM)
- * ========================================================================= */
-
-uint eac_eval(int pal[8], uint cnt[8], int base, int mult, int tbl, bool is_signed,
-              out uint map_out[8])
-{
-   int lo = is_signed ? -1023 : 0;
-   int hi = is_signed ? 1023 : 2047;
-   int base11 = is_signed ? (base * 8) : (base * 8 + 4);
-   int step = mult != 0 ? (mult * 8) : 1;
-
-   int eac_vals[8];
-   for (int j = 0; j < 8; j++)
-      eac_vals[j] = clamp(base11 + eac_mod_table[tbl * 8 + j] * step, lo, hi);
-
-   uint err = 0u;
-   for (int k = 0; k < 8; k++) {
-      if (cnt[k] == 0u) {
-         map_out[k] = 0u;
-         continue;
-      }
-      int target = pal[k];
-      uint best_d = 0xffffffffu;
-      uint best_j = 0u;
-      for (int j = 0; j < 8; j++) {
-         int d = eac_vals[j] - target;
-         uint d2 = uint(d * d);
-         if (d2 < best_d) {
-            best_d = d2;
-            best_j = uint(j);
-         }
-      }
-      map_out[k] = best_j;
-      err += best_d * cnt[k];
-   }
-   return err;
-}
-
-uvec2 eac_pack(int base, int mult, int tbl, bool is_signed,
-               uint pix_idx[16], uint pal_map[8])
-{
-   uint b0 = is_signed ? uint(clamp(base, -127, 127) & 0xff) : uint(clamp(base, 0, 255));
-   uint b1 = ((uint(mult) & 0xfu) << 4) | (uint(tbl) & 0xfu);
-
-   uint hi16 = 0u;
-   uint lo32 = 0u;
-   for (int x = 0; x < 4; x++) {
-      for (int y = 0; y < 4; y++) {
-         uint eidx = pal_map[pix_idx[y * 4 + x]] & 7u;
-         int sh = 45 - 3 * (x * 4 + y);
-         if (sh >= 32) {
-            hi16 |= eidx << uint(sh - 32);
-         } else if (sh <= 29) {
-            lo32 |= eidx << uint(sh);
-         } else {
-            /* sh == 30 (pixel p == 5): split across lo32[31:30] and hi16[0] */
-            lo32 |= (eidx & 3u) << 30u;
-            hi16 |= (eidx >> 2u);
-         }
-      }
-   }
-   uint w0 = b0 | (b1 << 8) | (((hi16 >> 8) & 0xffu) << 16) | ((hi16 & 0xffu) << 24);
-   uint w1 = bswap32(lo32);
-   return uvec2(w0, w1);
-}
-
-uvec2 transcode_bc4(uvec2 raw, bool is_signed)
-{
-   int pal[8];
-   bool six_val = false;
-   if (!is_signed) {
-      int e0 = int(raw.x & 0xffu);
-      int e1 = int((raw.x >> 8) & 0xffu);
-      int p0 = (e0 << 3) | (e0 >> 5);
-      int p1 = (e1 << 3) | (e1 >> 5);
-      pal[0] = p0;
-      pal[1] = p1;
-      if (e0 > e1) {
-         pal[2] = (6 * p0 + 1 * p1 + 3) / 7;
-         pal[3] = (5 * p0 + 2 * p1 + 3) / 7;
-         pal[4] = (4 * p0 + 3 * p1 + 3) / 7;
-         pal[5] = (3 * p0 + 4 * p1 + 3) / 7;
-         pal[6] = (2 * p0 + 5 * p1 + 3) / 7;
-         pal[7] = (1 * p0 + 6 * p1 + 3) / 7;
-      } else {
-         six_val = true;
-         pal[2] = (4 * p0 + 1 * p1 + 2) / 5;
-         pal[3] = (3 * p0 + 2 * p1 + 2) / 5;
-         pal[4] = (2 * p0 + 3 * p1 + 2) / 5;
-         pal[5] = (1 * p0 + 4 * p1 + 2) / 5;
-         pal[6] = 0;
-         pal[7] = 2047;
-      }
-   } else {
-      int e0 = bitfieldExtract(int(raw.x), 0, 8);
-      int e1 = bitfieldExtract(int(raw.x), 8, 8);
-      e0 = max(e0, -127);
-      e1 = max(e1, -127);
-      int p0 = div_round(e0 * 1023, 127);
-      int p1 = div_round(e1 * 1023, 127);
-      pal[0] = p0;
-      pal[1] = p1;
-      if (e0 > e1) {
-         pal[2] = div_round(6 * p0 + 1 * p1, 7);
-         pal[3] = div_round(5 * p0 + 2 * p1, 7);
-         pal[4] = div_round(4 * p0 + 3 * p1, 7);
-         pal[5] = div_round(3 * p0 + 4 * p1, 7);
-         pal[6] = div_round(2 * p0 + 5 * p1, 7);
-         pal[7] = div_round(1 * p0 + 6 * p1, 7);
-      } else {
-         six_val = true;
-         pal[2] = div_round(4 * p0 + 1 * p1, 5);
-         pal[3] = div_round(3 * p0 + 2 * p1, 5);
-         pal[4] = div_round(2 * p0 + 3 * p1, 5);
-         pal[5] = div_round(1 * p0 + 4 * p1, 5);
-         pal[6] = -1023;
-         pal[7] = 1023;
-      }
-   }
-
-   /* Unpack 16 x 3-bit little-endian indices starting at bit 16 of raw.x. */
-   uint bits_lo = (raw.x >> 16) | (raw.y << 16);
-   uint bits_hi = raw.y >> 16;
-
-   uint pix_idx[16];
-   uint cnt[8] = uint[](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-   int min_v = 4096;
-   int max_v = -4096;
-   for (int i = 0; i < 16; i++) {
-      int bp = i * 3;
-      uint k;
-      if (bp <= 29)
-         k = (bits_lo >> uint(bp)) & 7u;
-      else if (bp >= 32)
-         k = (bits_hi >> uint(bp - 32)) & 7u;
-      else
-         k = ((bits_lo >> uint(bp)) | (bits_hi << uint(32 - bp))) & 7u;
-      pix_idx[i] = k;
-      cnt[k] += 1u;
-      min_v = min(min_v, pal[k]);
-      max_v = max(max_v, pal[k]);
-   }
-
-   int b_lo = is_signed ? -127 : 0;
-   int b_hi = is_signed ? 127 : 255;
-
-   if (min_v == max_v) {
-      int base = is_signed ? clamp(div_round(min_v, 8), b_lo, b_hi)
-                           : clamp(min_v / 8, b_lo, b_hi);
-      int delta = min_v - (is_signed ? base * 8 : base * 8 + 4);
-      int tbl = 13;
-      uint eidx = 4u;
-      if (delta == -4) { tbl = 14; eidx = 0u; }
-      else if (delta == 3) { tbl = 14; eidx = 4u; }
-      else if (delta == -3) { tbl = 13; eidx = 2u; }
-      else if (delta == -2) { tbl = 13; eidx = 1u; }
-      else if (delta == -1) { tbl = 13; eidx = 0u; }
-      else if (delta == 1) { tbl = 13; eidx = 5u; }
-      else if (delta == 2) { tbl = 13; eidx = 6u; }
-      else if (delta != 0) {
-         uint tmp[8];
-         uint best = 0xffffffffu;
-         [[dont_unroll]] for (int t = 0; t < 16; t++) {
-            uint e = eac_eval(pal, cnt, base, 0, t, is_signed, tmp);
-            if (e < best) {
-               best = e;
-               tbl = t;
-               eidx = tmp[pix_idx[0]];
-               if (e == 0u) break;
-            }
-         }
-      }
-      uint map[8];
-      for (int k = 0; k < 8; k++) map[k] = eidx;
-      return eac_pack(base, 0, tbl, is_signed, pix_idx, map);
-   }
-
-   uint best_err = 0xffffffffu;
-   int best_base = 0, best_mult = 1, best_tbl = 0;
-   uint best_map[8] = uint[](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-   uint cur_map[8];
-   int range = max_v - min_v;
-
-   int inner_min = 4096, inner_max = -4096;
-   if (six_val && (cnt[6] != 0u || cnt[7] != 0u)) {
-      for (int k = 0; k < 6; k++) {
-         if (cnt[k] == 0u) continue;
-         inner_min = min(inner_min, pal[k]);
-         inner_max = max(inner_max, pal[k]);
-      }
-   }
-   bool has_inner = inner_min < inner_max && (inner_min > min_v || inner_max < max_v);
-
-   [[dont_unroll]] for (int t = 0; t < 16; t++) {
-      int span = eac_mod_max[t] - eac_mod_min[t];
-      int m0 = clamp((range + span * 4) / (span * 8), 1, 15);
-      int m_lo = range <= 24 ? 0 : max(m0 - 1, 1);
-      int m_hi = min(m0 + 1, 15);
-      [[dont_unroll]] for (int m = m_lo; m <= m_hi; m++) {
-         int step = m != 0 ? (m * 8) : 1;
-         int center2 = (min_v - eac_mod_min[t] * step) +
-                       (max_v - eac_mod_max[t] * step);
-         int base = is_signed ? clamp(div_round(center2, 16), b_lo, b_hi)
-                              : clamp(div_round(center2 - 8, 16), b_lo, b_hi);
-         uint e = eac_eval(pal, cnt, base, m, t, is_signed, cur_map);
-         if (e < best_err) {
-            best_err = e;
-            best_base = base;
-            best_mult = m;
-            best_tbl = t;
-            best_map = cur_map;
-            if (e == 0u) break;
-         }
-      }
-      if (best_err == 0u) break;
-      if (has_inner) {
-         int irange = inner_max - inner_min;
-         int m = clamp((irange + (span - 4) * 4) / ((span - 4) * 8), 1, 15);
-         int step = m * 8;
-         int center2 = (inner_min - eac_mod_table[t * 8 + 2] * step) +
-                       (inner_max - eac_mod_table[t * 8 + 6] * step);
-         int base = is_signed ? clamp(div_round(center2, 16), b_lo, b_hi)
-                              : clamp(div_round(center2 - 8, 16), b_lo, b_hi);
-         uint e = eac_eval(pal, cnt, base, m, t, is_signed, cur_map);
-         if (e < best_err) {
-            best_err = e;
-            best_base = base;
-            best_mult = m;
-            best_tbl = t;
-            best_map = cur_map;
-            if (e == 0u) break;
-         }
-      }
-   }
-
-   if (best_err != 0u) {
-      int b0 = best_base, m0 = best_mult, t0 = best_tbl;
-      [[dont_unroll]] for (int dm = -1; dm <= 1; dm++) {
-         int m = clamp(m0 + dm, 0, 15);
-         [[dont_unroll]] for (int db = -2; db <= 2; db++) {
-            if (dm == 0 && db == 0) continue;
-            int b = clamp(b0 + db, b_lo, b_hi);
-            uint e = eac_eval(pal, cnt, b, m, t0, is_signed, cur_map);
-            if (e < best_err) {
-               best_err = e;
-               best_base = b;
-               best_mult = m;
-               best_map = cur_map;
-            }
-         }
-      }
-   }
-
-   return eac_pack(best_base, best_mult, best_tbl, is_signed, pix_idx, best_map);
-}
-
-/* =========================================================================
- * BC1 -> ETC2 R8G8B8 / ETC2 R8G8B8A1
- * ========================================================================= */
-
-ivec3 pix_rgb[16];
-bool pix_trans[16];
-
-uint rgb_err2(ivec3 a, ivec3 b)
-{
-   ivec3 d = a - b;
-   return uint(d.x * d.x + d.y * d.y + d.z * d.z);
-}
-
-ivec3 q5(ivec3 v) { return clamp((v * 31 + 127) / 255, ivec3(0), ivec3(31)); }
-ivec3 q4(ivec3 v) { return clamp((v * 15 + 127) / 255, ivec3(0), ivec3(15)); }
-ivec3 e5to8(ivec3 v) { return (v << 3) | (v >> 2); }
-ivec3 e4to8(ivec3 v) { return (v << 4) | v; }
-
-uint pack_etc2_indices(uint sel[16])
-{
-   uint hi = 0u, lo = 0u;
-   for (int x = 0; x < 4; x++) {
-      for (int y = 0; y < 4; y++) {
-         uint s = sel[y * 4 + x];
-         uint bit = uint(y + x * 4);
-         hi |= ((s >> 1u) & 1u) << bit;
-         lo |= (s & 1u) << bit;
-      }
-   }
-   return ((hi >> 8) & 0xffu) | ((hi & 0xffu) << 8) |
-          (((lo >> 8) & 0xffu) << 16) | ((lo & 0xffu) << 24);
-}
-
-uint fit_subblock(int flip, int sub, ivec3 base, bool punch_non_opaque,
-                  out int best_tbl, inout uint sel[16])
-{
-   int coords[8];
-   int n = 0;
-   for (int y = 0; y < 4; y++)
-      for (int x = 0; x < 4; x++)
-         if ((flip != 0 ? (y >= 2 ? 1 : 0) : (x >= 2 ? 1 : 0)) == sub)
-            coords[n++] = y * 4 + x;
-
-   uint best_err = 0xffffffffu;
-   int win_t = 0;
-   uint win_s[8] = uint[](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-
-   [[dont_unroll]] for (int t = 0; t < 8; t++) {
-      ivec3 pcol[4];
-      for (int j = 0; j < 4; j++) {
-         int m = punch_non_opaque ? etc_mod_punch[t * 4 + j] : etc_mod_opaque[t * 4 + j];
-         pcol[j] = clamp(base + ivec3(m), ivec3(0), ivec3(255));
-      }
-      uint err = 0u;
-      uint cur_s[8];
-      for (int i = 0; i < 8; i++) {
-         int p = coords[i];
-         if (punch_non_opaque && pix_trans[p]) {
-            cur_s[i] = 2u;
-            continue;
-         }
-         ivec3 c = pix_rgb[p];
-         uint b_d = 0xffffffffu;
-         uint b_j = 0u;
-         for (int j = 0; j < 4; j++) {
-            if (punch_non_opaque && j == 2) continue;
-            uint d = rgb_err2(c, pcol[j]);
-            if (d < b_d) {
-               b_d = d;
-               b_j = uint(j);
-            }
-         }
-         cur_s[i] = b_j;
-         err += b_d;
-         if (err >= best_err) break;
-      }
-      if (err < best_err) {
-         best_err = err;
-         win_t = t;
-         win_s = cur_s;
-         if (err == 0u) break;
-      }
-   }
-
-   best_tbl = win_t;
-   for (int i = 0; i < 8; i++)
-      sel[coords[i]] = win_s[i];
-   return best_err;
-}
-
-ivec3 subblock_mean(int flip, int sub, bool skip_trans, out int count)
-{
-   ivec3 s = ivec3(0);
-   int cnt = 0;
-   for (int y = 0; y < 4; y++) {
-      for (int x = 0; x < 4; x++) {
-         if ((flip != 0 ? (y >= 2 ? 1 : 0) : (x >= 2 ? 1 : 0)) != sub) continue;
-         int p = y * 4 + x;
-         if (skip_trans && pix_trans[p]) continue;
-         s += pix_rgb[p];
-         cnt++;
-      }
-   }
-   count = cnt;
-   if (cnt > 0)
-      return (s + ivec3(cnt >> 1)) / cnt;
-   return ivec3(0);
-}
-
-ivec3 subblock_refined_mean(int flip, int sub, bool punch_non_opaque, int tbl, uint sel[16],
-                            ivec3 fallback)
-{
-   ivec3 s = ivec3(0);
-   int cnt = 0;
-   for (int y = 0; y < 4; y++) {
-      for (int x = 0; x < 4; x++) {
-         if ((flip != 0 ? (y >= 2 ? 1 : 0) : (x >= 2 ? 1 : 0)) != sub) continue;
-         int p = y * 4 + x;
-         if (punch_non_opaque && pix_trans[p]) continue;
-         int m = punch_non_opaque ? etc_mod_punch[tbl * 4 + int(sel[p])]
-                                  : etc_mod_opaque[tbl * 4 + int(sel[p])];
-         s += pix_rgb[p] - ivec3(m);
-         cnt++;
-      }
-   }
-   if (cnt > 0)
-      return clamp(ivec3(div_round(s.x, cnt), div_round(s.y, cnt), div_round(s.z, cnt)),
-                   ivec3(0), ivec3(255));
-   return fallback;
-}
-
-uint try_diff(int flip, bool opaque_bit, out uvec2 out_blk)
-{
-   bool punch_non_opaque = !opaque_bit;
-   int c0, c1;
-   ivec3 m0 = subblock_mean(flip, 0, punch_non_opaque, c0);
-   ivec3 m1 = subblock_mean(flip, 1, punch_non_opaque, c1);
-   if (c0 == 0 && c1 > 0) m0 = m1;
-   if (c1 == 0 && c0 > 0) m1 = m0;
-
-   uint best_err = 0xffffffffu;
-   ivec3 best_b0 = ivec3(0), best_d = ivec3(0);
-   int best_t0 = 0, best_t1 = 0;
-   uint best_sel[16];
-   for (int i = 0; i < 16; i++) best_sel[i] = 0u;
-
-   [[dont_unroll]] for (int pass = 0; pass < 2; pass++) {
-      ivec3 b0 = q5(m0);
-      ivec3 b1 = q5(m1);
-      ivec3 diff = b1 - b0;
-      for (int ch = 0; ch < 3; ch++) {
-         if (diff[ch] > 3) {
-            int mid = (b0[ch] + b1[ch]) / 2;
-            b0[ch] = clamp(mid - 1, 0, 28);
-            b1[ch] = b0[ch] + 3;
-         } else if (diff[ch] < -4) {
-            int mid = (b0[ch] + b1[ch]) / 2;
-            b0[ch] = clamp(mid + 2, 4, 31);
-            b1[ch] = b0[ch] - 4;
-         }
-         diff[ch] = b1[ch] - b0[ch];
-      }
-      int t0, t1;
-      uint sel[16];
-      uint e0 = fit_subblock(flip, 0, e5to8(b0), punch_non_opaque, t0, sel);
-      uint e1 = fit_subblock(flip, 1, e5to8(b1), punch_non_opaque, t1, sel);
-      uint tot = e0 + e1;
-      if (tot < best_err) {
-         best_err = tot;
-         best_b0 = b0;
-         best_d = diff;
-         best_t0 = t0;
-         best_t1 = t1;
-         best_sel = sel;
-         if (tot == 0u) break;
-      }
-      if (pass == 0) {
-         if (c0 > 0) m0 = subblock_refined_mean(flip, 0, punch_non_opaque, t0, sel, m0);
-         if (c1 > 0) m1 = subblock_refined_mean(flip, 1, punch_non_opaque, t1, sel, m1);
-         if (c0 == 0 && c1 > 0) m0 = m1;
-         if (c1 == 0 && c0 > 0) m1 = m0;
-      }
-   }
-
-   uint w0 = (uint((best_b0.x << 3) | (best_d.x & 7))) |
-             (uint((best_b0.y << 3) | (best_d.y & 7)) << 8) |
-             (uint((best_b0.z << 3) | (best_d.z & 7)) << 16) |
-             (uint((best_t0 << 5) | (best_t1 << 2) | (opaque_bit ? 2 : 0) | (flip & 1)) << 24);
-   out_blk = uvec2(w0, pack_etc2_indices(best_sel));
-   return best_err;
-}
-
-uint try_indiv(int flip, out uvec2 out_blk)
-{
-   int c0, c1;
-   ivec3 m0 = subblock_mean(flip, 0, false, c0);
-   ivec3 m1 = subblock_mean(flip, 1, false, c1);
-
-   uint best_err = 0xffffffffu;
-   ivec3 best_b0 = ivec3(0), best_b1 = ivec3(0);
-   int best_t0 = 0, best_t1 = 0;
-   uint best_sel[16];
-   for (int i = 0; i < 16; i++) best_sel[i] = 0u;
-
-   [[dont_unroll]] for (int pass = 0; pass < 2; pass++) {
-      ivec3 b0 = q4(m0);
-      ivec3 b1 = q4(m1);
-      int t0, t1;
-      uint sel[16];
-      uint e0 = fit_subblock(flip, 0, e4to8(b0), false, t0, sel);
-      uint e1 = fit_subblock(flip, 1, e4to8(b1), false, t1, sel);
-      uint tot = e0 + e1;
-      if (tot < best_err) {
-         best_err = tot;
-         best_b0 = b0;
-         best_b1 = b1;
-         best_t0 = t0;
-         best_t1 = t1;
-         best_sel = sel;
-         if (tot == 0u) break;
-      }
-      if (pass == 0) {
-         m0 = subblock_refined_mean(flip, 0, false, t0, sel, m0);
-         m1 = subblock_refined_mean(flip, 1, false, t1, sel, m1);
-      }
-   }
-
-   uint w0 = uint((best_b0.x << 4) | best_b1.x) |
-             (uint((best_b0.y << 4) | best_b1.y) << 8) |
-             (uint((best_b0.z << 4) | best_b1.z) << 16) |
-             (uint((best_t0 << 5) | (best_t1 << 2) | (flip & 1)) << 24);
-   out_blk = uvec2(w0, pack_etc2_indices(best_sel));
-   return best_err;
-}
-
-uint eval_4palette(ivec3 paint[4], bool punch_non_opaque, out uint sel[16])
-{
-   uint err = 0u;
-   for (int p = 0; p < 16; p++) {
-      if (punch_non_opaque && pix_trans[p]) {
-         sel[p] = 2u;
-         continue;
-      }
-      ivec3 c = pix_rgb[p];
-      uint b_d = 0xffffffffu;
-      uint b_j = 0u;
-      for (int j = 0; j < 4; j++) {
-         if (punch_non_opaque && j == 2) continue;
-         uint d = rgb_err2(c, paint[j]);
-         if (d < b_d) {
-            b_d = d;
-            b_j = uint(j);
-         }
-      }
-      sel[p] = b_j;
-      err += b_d;
-   }
-   return err;
-}
-
-uint try_t_mode(ivec3 c0_rgb, ivec3 c1_rgb, bool opaque_bit, out uvec2 out_blk)
-{
-   bool punch_non_opaque = !opaque_bit;
-   ivec3 b1 = q4(c0_rgb);
-   ivec3 b2 = q4(c1_rgb);
-   ivec3 C1 = e4to8(b1);
-   ivec3 C2 = e4to8(b2);
-
-   uint best_err = 0xffffffffu;
-   int best_di = 0;
-   uint best_sel[16], cur_sel[16];
-   for (int i = 0; i < 16; i++) best_sel[i] = 0u;
-
-   [[dont_unroll]] for (int di = 0; di < 8; di++) {
-      int dist = etc2_dist[di];
-      ivec3 paint[4];
-      paint[0] = C1;
-      paint[1] = clamp(C2 + ivec3(dist), ivec3(0), ivec3(255));
-      paint[2] = C2;
-      paint[3] = clamp(C2 - ivec3(dist), ivec3(0), ivec3(255));
-      uint e = eval_4palette(paint, punch_non_opaque, cur_sel);
-      if (e < best_err) {
-         best_err = e;
-         best_di = di;
-         best_sel = cur_sel;
-         if (e == 0u) break;
-      }
-   }
-
-   uint r1a = (uint(b1.x) >> 2) & 3u;
-   uint r1b = uint(b1.x) & 3u;
-   uint o0 = (r1a + r1b < 4u) ? ((r1a << 3) | 4u | r1b) : (0xE0u | (r1a << 3) | r1b);
-   uint o1 = (uint(b1.y) << 4) | uint(b1.z);
-   uint o2 = (uint(b2.x) << 4) | uint(b2.y);
-   uint o3 = (uint(b2.z) << 4) | ((uint(best_di >> 1) & 3u) << 2) |
-             (opaque_bit ? 2u : 0u) | (uint(best_di) & 1u);
-   out_blk = uvec2(o0 | (o1 << 8) | (o2 << 16) | (o3 << 24), pack_etc2_indices(best_sel));
-   return best_err;
-}
-
-uint try_h_mode(ivec3 c0_rgb, ivec3 c1_rgb, bool opaque_bit, out uvec2 out_blk)
-{
-   bool punch_non_opaque = !opaque_bit;
-   ivec3 q1 = q4(c0_rgb);
-   ivec3 q2 = q4(c1_rgb);
-
-   uint best_err = 0xffffffffu;
-   int best_di = 0;
-   ivec3 win1 = q1, win2 = q2;
-   uint best_sel[16], cur_sel[16];
-   for (int i = 0; i < 16; i++) best_sel[i] = 0u;
-
-   int orders = opaque_bit ? 2 : 1;
-   [[dont_unroll]] for (int ord = 0; ord < orders; ord++) {
-      ivec3 a = ord != 0 ? q2 : q1;
-      ivec3 b = ord != 0 ? q1 : q2;
-      ivec3 C1 = e4to8(a);
-      ivec3 C2 = e4to8(b);
-      int v1 = (C1.x << 16) | (C1.y << 8) | C1.z;
-      int v2 = (C2.x << 16) | (C2.y << 8) | C2.z;
-      int lsb = v1 >= v2 ? 1 : 0;
-
-      [[dont_unroll]] for (int di = lsb; di < 8; di += 2) {
-         int dist = etc2_dist[di];
-         ivec3 paint[4];
-         paint[0] = clamp(C1 + ivec3(dist), ivec3(0), ivec3(255));
-         paint[1] = clamp(C1 - ivec3(dist), ivec3(0), ivec3(255));
-         paint[2] = clamp(C2 + ivec3(dist), ivec3(0), ivec3(255));
-         paint[3] = clamp(C2 - ivec3(dist), ivec3(0), ivec3(255));
-         uint e = eval_4palette(paint, punch_non_opaque, cur_sel);
-         if (e < best_err) {
-            best_err = e;
-            best_di = di;
-            win1 = a;
-            win2 = b;
-            best_sel = cur_sel;
-         }
-      }
-   }
-
-   uint g1a = (uint(win1.y) >> 1) & 7u;
-   uint g1b = uint(win1.y) & 1u;
-   uint b1a = (uint(win1.z) >> 3) & 1u;
-   uint b1b_hi = (uint(win1.z) >> 1) & 3u;
-   uint b1b_lo = uint(win1.z) & 1u;
-   uint o0 = ((g1a >= 4u) ? 0x80u : 0u) | (uint(win1.x) << 3) | g1a;
-   uint hi2 = (g1b << 1) | b1a;
-   uint o1 = (hi2 + b1b_hi < 4u) ? ((hi2 << 3) | 4u | b1b_hi)
-                                 : (0xE0u | (hi2 << 3) | b1b_hi);
-   uint o2 = (b1b_lo << 7) | (uint(win2.x) << 3) | (uint(win2.y) >> 1);
-   uint o3 = ((uint(win2.y) & 1u) << 7) | (uint(win2.z) << 3) |
-             ((best_di & 4) != 0 ? 4u : 0u) | (opaque_bit ? 2u : 0u) |
-             ((best_di & 2) != 0 ? 1u : 0u);
-   out_blk = uvec2(o0 | (o1 << 8) | (o2 << 16) | (o3 << 24), pack_etc2_indices(best_sel));
-   return best_err;
-}
-
-uint try_planar(out uvec2 out_blk)
-{
-   ivec3 O, H, V, O8, H8, V8;
-   ivec3 maxv = ivec3(63, 127, 63);
-   ivec3 sum = ivec3(0), sx = ivec3(0), sy = ivec3(0);
-   for (int y = 0; y < 4; y++) {
-      int dy = 2 * y - 3;
-      for (int x = 0; x < 4; x++) {
-         ivec3 c = pix_rgb[y * 4 + x];
-         sum += c;
-         sx += c * (2 * x - 3);
-         sy += c * dy;
-      }
-   }
-   for (int ch = 0; ch < 3; ch++) {
-      int o = clamp(div_round(5 * sum[ch] - 3 * sx[ch] - 3 * sy[ch], 80), 0, 255);
-      int h = clamp(div_round(5 * sum[ch] + 5 * sx[ch] - 3 * sy[ch], 80), 0, 255);
-      int v = clamp(div_round(5 * sum[ch] - 3 * sx[ch] + 5 * sy[ch], 80), 0, 255);
-      int mv = maxv[ch];
-      O[ch] = clamp((o * mv + 127) / 255, 0, mv);
-      H[ch] = clamp((h * mv + 127) / 255, 0, mv);
-      V[ch] = clamp((v * mv + 127) / 255, 0, mv);
-   }
-   O8 = ivec3((O.x << 2) | (O.x >> 4), (O.y << 1) | (O.y >> 6), (O.z << 2) | (O.z >> 4));
-   H8 = ivec3((H.x << 2) | (H.x >> 4), (H.y << 1) | (H.y >> 6), (H.z << 2) | (H.z >> 4));
-   V8 = ivec3((V.x << 2) | (V.x >> 4), (V.y << 1) | (V.y >> 6), (V.z << 2) | (V.z >> 4));
-
-   uint err = 0u;
-   for (int y = 0; y < 4; y++) {
-      for (int x = 0; x < 4; x++) {
-         ivec3 pred = clamp((x * (H8 - O8) + y * (V8 - O8) + 4 * O8 + 2) >> 2,
-                            ivec3(0), ivec3(255));
-         err += rgb_err2(pix_rgb[y * 4 + x], pred);
-      }
-   }
-
-   uint ro = uint(O.x), go = uint(O.y), bo = uint(O.z);
-   uint rh = uint(H.x), gh = uint(H.y), bh = uint(H.z);
-   uint rv = uint(V.x), gv = uint(V.y), bv = uint(V.z);
-
-   uint o0 = (ro << 1) | (go >> 6);
-   if ((o0 & 7u) >= 4u) o0 |= 0x80u;
-   uint o1 = ((go & 0x3fu) << 1) | (bo >> 5);
-   if ((o1 & 7u) >= 4u) o1 |= 0x80u;
-   uint hi2 = (bo >> 3) & 3u;
-   uint lo2 = (bo >> 1) & 3u;
-   uint o2 = (hi2 + lo2 < 4u) ? ((hi2 << 3) | 4u | lo2) : (0xE0u | (hi2 << 3) | lo2);
-   uint o3 = ((bo & 1u) << 7) | ((rh & 0x3eu) << 1) | 2u | (rh & 1u);
-   uint o4 = (gh << 1) | (bh >> 5);
-   uint o5 = ((bh & 0x1fu) << 3) | (rv >> 3);
-   uint o6 = ((rv & 7u) << 5) | (gv >> 2);
-   uint o7 = ((gv & 3u) << 6) | bv;
-
-   out_blk = uvec2(o0 | (o1 << 8) | (o2 << 16) | (o3 << 24),
-                   o4 | (o5 << 8) | (o6 << 16) | (o7 << 24));
-   return err;
-}
-
-uvec2 transcode_bc1(uvec2 raw, bool punchthrough)
-{
-   uint c0 = raw.x & 0xffffu;
-   uint c1 = raw.x >> 16;
-   uint bits = raw.y;
-
-   ivec3 pal[4];
-   bool pal_trans[4] = bool[](false, false, false, false);
-
-   int r0 = int((c0 >> 11) & 31u); r0 = (r0 << 3) | (r0 >> 2);
-   int g0 = int((c0 >> 5) & 63u);  g0 = (g0 << 2) | (g0 >> 4);
-   int b0 = int(c0 & 31u);         b0 = (b0 << 3) | (b0 >> 2);
-   int r1 = int((c1 >> 11) & 31u); r1 = (r1 << 3) | (r1 >> 2);
-   int g1 = int((c1 >> 5) & 63u);  g1 = (g1 << 2) | (g1 >> 4);
-   int b1 = int(c1 & 31u);         b1 = (b1 << 3) | (b1 >> 2);
-
-   pal[0] = ivec3(r0, g0, b0);
-   pal[1] = ivec3(r1, g1, b1);
-   if (c0 > c1) {
-      pal[2] = (2 * pal[0] + pal[1] + 1) / 3;
-      pal[3] = (pal[0] + 2 * pal[1] + 1) / 3;
-   } else {
-      pal[2] = (pal[0] + pal[1]) / 2;
-      pal[3] = ivec3(0);
-      if (punchthrough)
-         pal_trans[3] = true;
-   }
-
-   bool has_trans = false;
-   bool all_same = true;
-   uint first_idx = bits & 3u;
-   for (int i = 0; i < 16; i++) {
-      uint k = (bits >> uint(2 * i)) & 3u;
-      if (k != first_idx) all_same = false;
-      pix_rgb[i] = pal[k];
-      pix_trans[i] = pal_trans[k];
-      if (pal_trans[k]) has_trans = true;
-   }
-
-   if (all_same) {
-      if (has_trans)
-         return uvec2(0u, 0x0000ffffu);
-      uvec2 pblk, dblk;
-      uint ep = try_planar(pblk);
-      if (ep == 0u) return pblk;
-      uint ed = try_diff(0, true, dblk);
-      return ed < ep ? dblk : pblk;
-   }
-
-   uint best_err = 0xffffffffu;
-   uvec2 best_blk = uvec2(0u), cur_blk;
-   bool opaque_bit = !has_trans;
-
-   for (int flip = 0; flip < 2; flip++) {
-      uint e = try_diff(flip, opaque_bit, cur_blk);
-      if (e < best_err) { best_err = e; best_blk = cur_blk; if (e == 0u) return best_blk; }
-   }
-
-   if (!punchthrough) {
-      for (int flip = 0; flip < 2; flip++) {
-         uint e = try_indiv(flip, cur_blk);
-         if (e < best_err) { best_err = e; best_blk = cur_blk; if (e == 0u) return best_blk; }
-      }
-   }
-
-   if (!has_trans) {
-      ivec3 mid01 = (pal[0] + pal[1]) / 2;
-      ivec3 mid02 = (pal[0] + pal[2]) / 2;
-      ivec3 mid13 = (pal[1] + pal[3]) / 2;
-
-      ivec3 t_a[5] = ivec3[](pal[0], pal[1], pal[0], pal[1], pal[3]);
-      ivec3 t_b[5] = ivec3[](mid13,  mid02,  pal[3], pal[2], mid01);
-      int tn = (c0 <= c1) ? 5 : 4;
-      [[dont_unroll]] for (int i = 0; i < tn; i++) {
-         uint e = try_t_mode(t_a[i], t_b[i], true, cur_blk);
-         if (e < best_err) { best_err = e; best_blk = cur_blk; if (e == 0u) return best_blk; }
-      }
-
-      ivec3 h_a[2] = ivec3[](mid02, pal[0]);
-      ivec3 h_b[2] = ivec3[](mid13, pal[1]);
-      [[dont_unroll]] for (int i = 0; i < 2; i++) {
-         uint e = try_h_mode(h_a[i], h_b[i], true, cur_blk);
-         if (e < best_err) { best_err = e; best_blk = cur_blk; if (e == 0u) return best_blk; }
-      }
-
-      uint ep = try_planar(cur_blk);
-      if (ep < best_err) { best_err = ep; best_blk = cur_blk; }
-   } else {
-      ivec3 mid02 = (pal[0] + pal[2]) / 2;
-      ivec3 mid12 = (pal[1] + pal[2]) / 2;
-
-      ivec3 t_a[3] = ivec3[](pal[2], pal[0], pal[1]);
-      ivec3 t_b[3] = ivec3[](pal[2], mid12,  mid02);
-      [[dont_unroll]] for (int i = 0; i < 3; i++) {
-         uint e = try_t_mode(t_a[i], t_b[i], false, cur_blk);
-         if (e < best_err) { best_err = e; best_blk = cur_blk; if (e == 0u) return best_blk; }
-      }
-
-      ivec3 h_a[2] = ivec3[](mid02, mid12);
-      ivec3 h_b[2] = ivec3[](pal[1], pal[0]);
-      [[dont_unroll]] for (int i = 0; i < 2; i++) {
-         uint e = try_h_mode(h_a[i], h_b[i], false, cur_blk);
-         if (e < best_err) { best_err = e; best_blk = cur_blk; if (e == 0u) return best_blk; }
-      }
-   }
-   return best_blk;
-}
 
 void main()
 {
-   uint bx = gl_GlobalInvocationID.x;
-   uint by = gl_GlobalInvocationID.y;
-   uint bz = gl_GlobalInvocationID.z;
-   if (bx >= pc.blocks_x || by >= pc.blocks_y)
+   uvec3 p = gl_GlobalInvocationID;
+   if (p.x >= pc.blocks_x || p.y >= pc.blocks_y)
       return;
-
-   uint fmt = FORMAT < 255u ? FORMAT : pc.format;
-   uint bb = (fmt == 6u || fmt == 7u) ? 16u : 8u;
-   uint soff = (bz * pc.src_slice_pitch + by * pc.src_row_pitch + bx * bb) >> 2;
-   uint doff = (bz * pc.dst_slice_pitch + by * pc.dst_row_pitch + bx * bb) >> 2;
-
-   Words src = Words(pc.src);
-   OutWords dst = OutWords(pc.dst);
-
-   if (fmt == 0u || fmt == 1u) {
-      uvec2 o = transcode_bc1(uvec2(src.w[soff], src.w[soff + 1u]), fmt == 0u);
-      dst.w[doff] = o.x;
-      dst.w[doff + 1u] = o.y;
-   } else if (fmt == 4u || fmt == 5u) {
-      uvec2 o = transcode_bc4(uvec2(src.w[soff], src.w[soff + 1u]), fmt == 5u);
-      dst.w[doff] = o.x;
-      dst.w[doff + 1u] = o.y;
-   } else if (fmt == 6u || fmt == 7u) {
-      bool is_signed = (fmt == 7u);
-      uvec2 o0 = transcode_bc4(uvec2(src.w[soff], src.w[soff + 1u]), is_signed);
-      uvec2 o1 = transcode_bc4(uvec2(src.w[soff + 2u], src.w[soff + 3u]), is_signed);
-      dst.w[doff] = o0.x;
-      dst.w[doff + 1u] = o0.y;
-      dst.w[doff + 2u] = o1.x;
-      dst.w[doff + 3u] = o1.y;
+   uint src = (p.z * pc.src_slice_pitch + p.y * pc.src_row_pitch) / 8u + p.x;
+   uint dst = (p.z * pc.dst_slice_pitch + p.y * pc.dst_row_pitch) / 8u + p.x;
+   Pairs r = Pairs(pc.src);
+   Words t = Words(pc.table);
+   OutWords w = OutWords(pc.dst);
+   uint x = r.w[src].x, bits = r.w[src].y;
+   uint a = x & 65535u, b = x >> 16;
+   bool four = a > b;
+   bool rgba = pc.format == 0u;
+   if (bits == 0u || bits == 0x55555555u) {
+      uint off = bits == 0u ? a : b;
+      w.w[dst] = Pairs(pc.table).w[off];
+      return;
    }
+
+   if (rgba && !four && bits == 0xffffffffu) {
+      w.w[dst] = uvec2(0u, 0xffffu);
+      return;
+   }
+   ivec3 u = ivec3(a >> 11, (a >> 5) & 63u, a & 31u), v = ivec3(b >> 11, (b >> 5) & 63u, b & 31u);
+   ivec3 m = ivec3(31, 63, 31);
+   ivec3 palette[4];
+   palette[0] = (u * 255 + m / 2) / m;
+   palette[1] = (v * 255 + m / 2) / m;
+   palette[2] = four ? ((2 * u + v) * 85 + m / 2) / m : ((u + v) * 255 + m) / (2 * m);
+   palette[3] = four ? ((u + 2 * v) * 85 + m / 2) / m : ivec3(0);
+   ivec4 red = ivec4(palette[0].r, palette[1].r, palette[2].r, palette[3].r);
+   ivec4 green = ivec4(palette[0].g, palette[1].g, palette[2].g, palette[3].g);
+   ivec4 blue = ivec4(palette[0].b, palette[1].b, palette[2].b, palette[3].b);
+   // One bit per source texel for each BC1 selector.
+   uvec4 eq = (bits ^ uvec4(0u, 0x55555555u, 0xaaaaaaaau, 0xffffffffu));
+   eq = ~(eq | (eq >> 1)) & 0x55555555u;
+   bool transparent = rgba && !four && eq.w != 0;
+   if (transparent)
+      eq.w = 0;
+   uint best = 0xffffffffu, head = 0u, map = 0u, halfmask = 0u;
+
+   ivec4 count = bitCount(eq);
+   // Word offsets from wrapper_bcn_etc2_lut.h.
+   const uint ranges = 131072u, headers = ranges + 18u;
+   const int planar = int(headers) + 4 * 4096 + 3 * 256;
+   // T, H, then two orientations each of differential and RGB-only individual.
+   [[dont_unroll]] for (int c = 0; c < (rgba ? 4 : 6); c++) {
+      bool global = c < 2, h = c == 1, individual = c >= 4;
+      uint mask = (c & 1) == 0 ? 0x0f0f0f0fu : 65535u;
+      ivec4 hist = global ? count : bitCount(eq & mask);
+      ivec3 base0 = ivec3(0), base1 = ivec3(0);
+      int N = 0, M = 0;
+      if (!global) {
+         for (int i = 0; i < 4; i++) {
+            base0 += palette[i] * hist[i];
+            base1 += palette[i] * (count[i] - hist[i]);
+            N += hist[i];
+            M += count[i] - hist[i];
+         }
+         int q = individual ? 15 : 31;
+         base0 = (base0 * q + 127 * N) / max(255 * N, 1);
+         base1 = (base1 * q + 127 * M) / max(255 * M, 1);
+         base0 = N == 0 ? base1 : base0;
+         base1 = M == 0 ? base0 : base1;
+         if (!individual) {
+            ivec3 delta = clamp(base1 - base0, ivec3(-4), ivec3(3));
+            base0 = (N * base0 + M * (base1 - delta) + (N + M) / 2) / (N + M);
+            base1 = base0 + delta;
+         }
+      }
+      uint total = 0u, maps = 0u, hdr = 0u;
+      [[dont_unroll]] for (int s = 0; s < (global ? 1 : 2); s++) {
+         uint err = 0xffffffffu, win_map = 0u, win_header = 0u;
+         uint ptr = ranges + min(uint(c), 2u) * 6u + (transparent ? 2u : (!four ? 4u : 0u));
+         uint start = t.w[ptr], end = t.w[ptr + 1];
+         [[dont_unroll]] for (uint z = start; z < end; z += 3) {
+            uint data = t.w[z];
+            ivec2 modpair = ivec2(t.w[z + 1], t.w[z + 2]);
+            ivec3 A, B;
+            uint word;
+            if (global) {
+               A = (palette[data & 3u] + palette[(data >> 2) & 3u] + 17) / 34;
+               B = (palette[(data >> 4) & 3u] + palette[(data >> 6) & 3u] + 17) / 34;
+               uint ka = uint(A.x * 256 + A.y * 16 + A.z), kb = uint(B.x * 256 + B.y * 16 + B.z);
+               if (h && ((ka >= kb) != ((data & 256u) != 0)))
+                  continue;
+               uint off = headers + uint(c) * 8192u;
+               word = t.w[off + ka] | t.w[off + 4096u + kb] | (data & 0xff000000u);
+               A *= 17;
+               B *= 17;
+            } else {
+               A = s == 0 ? base0 : base1;
+               ivec3 q =
+                   individual ? (s == 0 ? A * 16 : A) : (s == 0 ? A * 8 : ((base1 - base0) & 7));
+               word = uint(q.x | (q.y << 8) | (q.z << 16)) | (data << (s == 0 ? 29 : 26));
+               A = individual ? A * 17 : ((A << 3) | (A >> 2));
+               B = A;
+            }
+            // Score all four palette entries together, tie-breaking by selector.
+            ivec4 low = ivec4(0x7fffffff);
+            for (int j = 0; j < 4; j++) {
+               if (transparent && j == 2)
+                  continue;
+               int modifier = bitfieldExtract(modpair[j >> 1], 16 * (j & 1), 16);
+               ivec3 q = clamp((j < (h ? 2 : 1) ? A : B) + modifier, ivec3(0), ivec3(255));
+               ivec4 dr = red - q.x, dg = green - q.y, db = blue - q.z;
+               low = min(low, (dr * dr + dg * dg + db * db) * 4 + j);
+            }
+            ivec4 errors = (low >> 2) * hist;
+            uint e = uint(errors.x + errors.y + errors.z + errors.w);
+            uvec4 sel = uvec4(low) & 3u;
+            uint selectors = sel.x | (sel.y << 2) | (sel.z << 4) | (sel.w << 6);
+            if (e < err) {
+               err = e;
+               win_map = transparent ? ((selectors & 63u) | 128u) : selectors;
+               win_header = word;
+            }
+         }
+         total += err;
+         maps |= win_map << (8 * s);
+         hdr |= win_header;
+         hist = count - hist;
+      }
+      if (total < best) {
+         best = total;
+         head = hdr | ((!transparent && !individual ? 2u : 0u) | (!global ? uint(c & 1) : 0u))
+                          << 24;
+         map = maps;
+         halfmask = global ? 0xffffffffu : mask;
+      }
+   }
+   // Pack only the winner and accumulate the spatial moments in the same pass.
+   uint pix = 0u;
+   ivec3 sum = ivec3(0), dx = sum, dy = sum;
+   for (uint i = 0u; i < 16u; i++) {
+      uint k = (bits >> (2 * i)) & 3u;
+      sum += palette[k];
+      dx += palette[k] * (2 * int(i & 3u) - 3);
+      dy += palette[k] * (2 * int(i >> 2) - 3);
+      uint s = (map >> (2 * k + (((halfmask >> (2 * i)) & 1u) == 0u ? 8u : 0u))) & 3u;
+      uint j = ((i >> 2) + 4 * (i & 3u)) ^ 8u;
+      pix |= ((s >> 1) | ((s & 1u) << 16)) << j;
+   }
+   if (!transparent) {
+      // Least-squares origin and extrapolated horizontal and vertical endpoints.
+      ivec3 O = 5 * sum - 3 * (dx + dy);
+      ivec3 H = O + 8 * dx, V = O + 8 * dy;
+      uint l = 0u, h = 0u, e = 0u;
+      for (int j = 0; j < 3; j++) {
+         ivec3 val = clamp((ivec3(O[j], H[j], V[j]) + 40) / 80, ivec3(0), ivec3(255));
+         for (int r = 0; r < 3; r++) {
+            int k = planar + 3 * (256 * (3 * j + r) + val[r]);
+            h |= t.w[k];
+            l |= t.w[k + 1];
+            val[r] = int(t.w[k + 2]);
+         }
+         O[j] = val.x;
+         H[j] = val.y;
+         V[j] = val.z;
+      }
+      for (int i = 0; i < 16; i++) {
+         ivec3 d =
+             palette[(bits >> (2 * i)) & 3u] -
+             clamp(((i & 3) * (H - O) + (i >> 2) * (V - O) + 4 * O + 2) >> 2, ivec3(0), ivec3(255));
+         e += uint(d.x * d.x + d.y * d.y + d.z * d.z);
+      }
+      if (e < best) {
+         head = h;
+         pix = l;
+      }
+   }
+   w.w[dst] = uvec2(head, pix);
 }
