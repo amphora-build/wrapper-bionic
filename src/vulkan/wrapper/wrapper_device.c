@@ -243,8 +243,14 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
              break;
           }
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT:
-             if (pdevice->base_supported_extensions.EXT_robustness2)
+             if (pdevice->base_supported_extensions.EXT_robustness2) {
+                VkPhysicalDeviceRobustness2FeaturesEXT *r2 =
+                   (VkPhysicalDeviceRobustness2FeaturesEXT *)current;
+                r2->robustBufferAccess2 &= pdevice->base_supported_features.robustBufferAccess2;
+                r2->robustImageAccess2 &= pdevice->base_supported_features.robustImageAccess2;
+                r2->nullDescriptor &= pdevice->base_supported_features.nullDescriptor;
                 break;
+             }
              WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceRobustness2FeaturesEXT from pNext chain");
              unlink_vk_struct(create_info, &current, &prev);
              continue;
