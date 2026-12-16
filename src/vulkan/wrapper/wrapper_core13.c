@@ -122,10 +122,11 @@ wrapper_core13_wanted(const struct wrapper_physical_device *pdevice,
 {
    if (pdevice->properties2.properties.apiVersion >= VK_API_VERSION_1_3)
       return false;
-   bool d3d = engine_name &&
-      (strstr(engine_name, "DXVK") || strstr(engine_name, "vkd3d"));
+   bool wants_core13 = engine_name &&
+      (strstr(engine_name, "DXVK") || strstr(engine_name, "vkd3d") ||
+       !strcmp(engine_name, "mesa zink"));
    return debug_get_bool_option("WRAPPER_EMULATE_VULKAN_1_3",
-      d3d && wrapper_app_api_version(pdevice) >= VK_API_VERSION_1_3);
+      wants_core13 && wrapper_app_api_version(pdevice) >= VK_API_VERSION_1_3);
 }
 
 static void

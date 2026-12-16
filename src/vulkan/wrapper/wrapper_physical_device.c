@@ -599,14 +599,15 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
           debug_get_bool_option("WRAPPER_GRAPHICS_QUEUE_FAMILY_ONLY", true))
          wrapper_hide_compute_queue_families(pdevice);
 
-      /* DXVK > 2.4.1 requires VK_KHR_maintenance5. Some drivers (e.g. Xclipse)
-       * don't expose it. Emulate it for any D3D client whose base driver lacks
-       * it (NOT Samsung-gated -- the base-lacks guard limits it to drivers that
-       * actually need it). Feature faked in Features2, struct unlinked from the
-       * real CreateDevice, entrypoints implemented in wrapper_device.c. */
+      /* DXVK > 2.4.1 and Mesa 26 Zink require VK_KHR_maintenance5. Drivers below
+       * Vulkan 1.4 (e.g. Xclipse 940 Vk 1.3.279, Mali-G68 Vk 1.3.219, Mali-G610
+       * Vk 1.1.177) don't expose it. Emulate it for D3D and mesa zink whenever
+       * the base driver lacks it. Feature faked in Features2, struct unlinked
+       * from the real CreateDevice, entrypoints implemented in wrapper_device.c. */
       {
          bool is_d3d = strstr(engine_name, "DXVK") || strstr(engine_name, "vkd3d");
-         if (is_d3d && !pdevice->base_supported_extensions.KHR_maintenance5) {
+         bool is_zink = !strcmp(engine_name, "mesa zink");
+         if ((is_d3d || is_zink) && !pdevice->base_supported_extensions.KHR_maintenance5) {
             WRAPPER_LOG(info, "Faking VK_KHR_maintenance5 (base driver lacks it)");
             pdevice->vk.supported_extensions.KHR_maintenance5 = true;
             supported_features->maintenance5 = true;
