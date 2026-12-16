@@ -2219,6 +2219,125 @@ wrapper_BindBufferMemory2(VkDevice _device,
    return VK_SUCCESS;
 }
 
+static bool
+is_64bpp_compressed_format(VkFormat f)
+{
+   switch (f) {
+   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+   case VK_FORMAT_BC4_UNORM_BLOCK:
+   case VK_FORMAT_BC4_SNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
+   case VK_FORMAT_EAC_R11_UNORM_BLOCK:
+   case VK_FORMAT_EAC_R11_SNORM_BLOCK:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Samsung Xclipse 940 (AMD RDNA3 PAL) can reject vkBindImageMemory with
+ * VK_ERROR_UNKNOWN (-13) on sub-allocated 64-bit-per-block compressed
+ * mipmapped images (BC1 / EAC_R11) when offset/size is below 64 KB tile
+ * granularity. Enforce 64 KB alignment & size granularity on vendor 0x144d. */
+static void
+xclipse_adjust_image_mem_reqs(struct wrapper_device *device, VkFormat stored,
+                              VkMemoryRequirements *mr)
+{
+   if (device->physical->properties2.properties.vendorID != 0x144d ||
+       !is_64bpp_compressed_format(stored) || !mr->size)
+      return;
+   if (wrapper_diag_on()) {
+      static int logged = 0;
+      if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 16)
+         wrapper_diag_append("[MEMREQ_RAW] fmt=%d size=0x%llx align=0x%llx bits=0x%x\n",
+                             stored, (unsigned long long)mr->size,
+                             (unsigned long long)mr->alignment, mr->memoryTypeBits);
+   }
+   const VkDeviceSize min_align = 65536ull;
+   if (mr->alignment < min_align)
+      mr->alignment = min_align;
+   mr->size = (mr->size + min_align - 1ull) & ~(min_align - 1ull);
+}
+
+static void
+wrapper_log_bind_image_fail(struct wrapper_device *device, VkImage image,
+                            VkDeviceMemory memory, VkDeviceSize offset, VkResult res)
+{
+   struct wrapper_image *wi = get_wrapper_image_from_handle(device, image);
+   VkMemoryRequirements raw = { 0 };
+   device->dispatch_table.GetImageMemoryRequirements(device->dispatch_handle, image, &raw);
+   WRAPPER_LOG(error, "BindImageMemory failed img=%04x fmt=%d->%d %ux%ux%u mips=%u "
+                      "flags=0x%x usage=0x%x mem=%04x off=0x%llx rawSize=0x%llx "
+                      "rawAlign=0x%llx rawBits=0x%x res=%d",
+               (unsigned)((uintptr_t)image & 0xffff),
+               wi ? wi->info.format : 0, wi ? wi->stored_format : 0,
+               wi ? wi->info.extent.width : 0, wi ? wi->info.extent.height : 0,
+               wi ? wi->info.extent.depth : 0, wi ? wi->info.mipLevels : 0,
+               wi ? wi->info.flags : 0, wi ? wi->info.usage : 0,
+               (unsigned)((uintptr_t)memory & 0xffff), (unsigned long long)offset,
+               (unsigned long long)raw.size, (unsigned long long)raw.alignment,
+               raw.memoryTypeBits, res);
+   if (wrapper_diag_on())
+      wrapper_diag_append("[BIND_FAIL] img=%04x fmt=%d->%d %ux%ux%u mips=%u "
+                          "flags=0x%x usage=0x%x mem=%04x off=0x%llx rawSize=0x%llx "
+                          "rawAlign=0x%llx rawBits=0x%x res=%d\n",
+                          (unsigned)((uintptr_t)image & 0xffff),
+                          wi ? wi->info.format : 0, wi ? wi->stored_format : 0,
+                          wi ? wi->info.extent.width : 0, wi ? wi->info.extent.height : 0,
+                          wi ? wi->info.extent.depth : 0, wi ? wi->info.mipLevels : 0,
+                          wi ? wi->info.flags : 0, wi ? wi->info.usage : 0,
+                          (unsigned)((uintptr_t)memory & 0xffff), (unsigned long long)offset,
+                          (unsigned long long)raw.size, (unsigned long long)raw.alignment,
+                          raw.memoryTypeBits, res);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_BindImageMemory(VkDevice _device,
+                        VkImage image,
+                        VkDeviceMemory memory,
+                        VkDeviceSize memoryOffset)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   VkResult res = device->dispatch_table.BindImageMemory(device->dispatch_handle,
+                                                         image, memory, memoryOffset);
+   if (res != VK_SUCCESS)
+      wrapper_log_bind_image_fail(device, image, memory, memoryOffset, res);
+   return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_GetImageMemoryRequirements(VkDevice _device,
+                                   VkImage image,
+                                   VkMemoryRequirements *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   device->dispatch_table.GetImageMemoryRequirements(device->dispatch_handle,
+                                                     image, pMemoryRequirements);
+   struct wrapper_image *wi = get_wrapper_image_from_handle(device, image);
+   if (wi)
+      xclipse_adjust_image_mem_reqs(device, wi->stored_format, pMemoryRequirements);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_GetImageMemoryRequirements2(VkDevice _device,
+                                    const VkImageMemoryRequirementsInfo2 *pInfo,
+                                    VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   device->dispatch_table.GetImageMemoryRequirements2(device->dispatch_handle,
+                                                      pInfo, pMemoryRequirements);
+   struct wrapper_image *wi = get_wrapper_image_from_handle(device, pInfo->image);
+   if (wi)
+      xclipse_adjust_image_mem_reqs(device, wi->stored_format,
+                                    &pMemoryRequirements->memoryRequirements);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_BindImageMemory2(VkDevice _device,
                          uint32_t bindInfoCount,
@@ -2253,6 +2372,12 @@ wrapper_BindImageMemory2(VkDevice _device,
 
    VkResult res = device->dispatch_table.BindImageMemory2(device->dispatch_handle,
       bindInfoCount, driver_infos);
+   if (res != VK_SUCCESS) {
+      for (uint32_t i = 0; i < bindInfoCount; i++)
+         wrapper_log_bind_image_fail(device, driver_infos[i].image,
+                                     driver_infos[i].memory,
+                                     driver_infos[i].memoryOffset, res);
+   }
 
    if (statuses) {
       for (uint32_t i = 0; i < bindInfoCount; i++) {
@@ -2469,6 +2594,7 @@ wrapper_device_image_memory_requirements(struct wrapper_device *device,
    if (res == VK_SUCCESS && device->dispatch_table.GetDeviceImageMemoryRequirements) {
       device->dispatch_table.GetDeviceImageMemoryRequirements(device->dispatch_handle,
                                                               &info, pMemoryRequirements);
+      xclipse_adjust_image_mem_reqs(device, ci.format, &pMemoryRequirements->memoryRequirements);
       ralloc_free(storage);
       return;
    }
@@ -2489,6 +2615,7 @@ wrapper_device_image_memory_requirements(struct wrapper_device *device,
    };
    device->dispatch_table.GetImageMemoryRequirements2(device->dispatch_handle,
       &image_info, pMemoryRequirements);
+   xclipse_adjust_image_mem_reqs(device, ci.format, &pMemoryRequirements->memoryRequirements);
    device->dispatch_table.DestroyImage(device->dispatch_handle, image, NULL);
 }
 
