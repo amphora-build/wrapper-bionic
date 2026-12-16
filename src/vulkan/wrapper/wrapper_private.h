@@ -38,7 +38,6 @@ struct wrapper_physical_device {
 
    int dma_heap_fd;
    int emulate_bcn;
-   bool etc2_ok;
    uint32_t native_bcn_mask;
    bool is_vkd3d;
    uint32_t queue_family_count;
@@ -78,19 +77,10 @@ VK_DEFINE_HANDLE_CASTS(wrapper_queue, vk.base, VkQueue,
 
 enum {
    BCN_SLOT_DECODE, BCN_SLOT_ASTC4, BCN_SLOT_ASTC6, BCN_SLOT_ASTC8, BCN_SLOT_HDR,
-   BCN_SLOT_ENC_BC15, BCN_SLOT_ENC_BC6H, BCN_SLOT_ENC_BC7, BCN_SLOT_ETC2,
-   BCN_SLOT_EAC, BCN_SLOT_COUNT
+   BCN_SLOT_ENC_BC15, BCN_SLOT_ENC_BC6H, BCN_SLOT_ENC_BC7, BCN_SLOT_COUNT
 };
 
 enum { BCN_NONE, BCN_QUEUED, BCN_BUILDING, BCN_BUILT, BCN_TESTED, BCN_FAILED };
-
-struct bcn_tool_buffer {
-   VkBuffer buffer;
-   VkDeviceMemory memory;
-   VkDeviceAddress address;
-   void *map;
-   bool coherent;
-};
 
 struct wrapper_device {
    struct vk_device vk;
@@ -188,9 +178,6 @@ struct wrapper_device {
    VkShaderModule bcn_astc_hdr_module;
    VkShaderModule bcn_astc_fast_module;
    VkShaderModule bcn_astc_fast_sg_module;
-   VkShaderModule bcn_etc2_module;
-   VkShaderModule bcn_eac_module;
-   struct bcn_tool_buffer bcn_lut, bcn_lut_stage;
    VkShaderModule bcn_split_modules[2];    /* decode per format, ASTC 4x4 without the direct step */
    VkPipeline bcn_decode_fmt[11];          /* per-format decoders when the full one does not build */
    bool bcn_decode_split;
@@ -285,7 +272,6 @@ struct wrapper_image {
    struct list_head link;
    VkImage dispatch_handle;
    VkImageCreateInfo info;
-   VkFormat stored_format;
 
    bool is_emulated_bgra8;
    bool is_wsi_image;

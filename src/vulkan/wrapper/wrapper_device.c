@@ -1334,16 +1334,15 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    D("  BCn: emulate=%d  ASTC=%s  BC1=%s  transcode=%s  cache=%s  upload=%s\n",
      pdev->emulate_bcn,
      getenv("WRAPPER_ASTC_BLOCK") ? getenv("WRAPPER_ASTC_BLOCK") : "4x4",
-     is_etc2_eac(get_format_for_bcn(pdev, VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "etc2" :
-     is_astc_6x6(get_format_for_bcn(pdev, VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "6x6" :
-     is_astc_8x8(get_format_for_bcn(pdev, VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "8x8" :
-     is_astc_4x4(get_format_for_bcn(pdev, VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "4x4" : "decode",
+     is_astc_6x6(get_format_for_bcn(VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "6x6" :
+     is_astc_8x8(get_format_for_bcn(VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "8x8" :
+     is_astc_4x4(get_format_for_bcn(VK_FORMAT_BC1_RGB_UNORM_BLOCK)) ? "4x4" : "decode",
      wrapper_bcn_gpu_path() ? "GPU" : "CPU",
      (!getenv("WRAPPER_USE_BCN_CACHE") || atoi(getenv("WRAPPER_USE_BCN_CACHE"))) ? "on" : "off",
      bcn_upload_enabled() ? "on" : "off");
    D("  format diag                   : wrapper-fmtdiag-1\n");
    D("  BCn policy (WRAPPER_BCN_POLICY): %s  BC6H=%s\n", bcn_policy_desc(),
-     is_astc_hdr_4x4(get_format_for_bcn(pdev, VK_FORMAT_BC6H_UFLOAT_BLOCK)) ? "ASTC 4x4 HDR" : "decoded");
+     is_astc_hdr_4x4(get_format_for_bcn(VK_FORMAT_BC6H_UFLOAT_BLOCK)) ? "ASTC 4x4 HDR" : "decoded");
    D("  VK_EXT_device_fault report    : %s\n",
      !pdev->base_supported_extensions.EXT_device_fault ? "unsupported by base driver" :
      (!getenv("WRAPPER_DEVICE_FAULT") || atoi(getenv("WRAPPER_DEVICE_FAULT")))
@@ -1501,35 +1500,10 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    wrapper_create_info.enabledExtensionCount = wrapper_enable_extension_count;
    wrapper_create_info.ppEnabledExtensionNames = wrapper_enable_extensions;
    
-   /* Feature filtering, extension lowering and BDA injection all write the
-    * chain. Own its nodes until the underlying CreateDevice has returned. */
-   void *features = ralloc_context(NULL);
-   VkBaseOutStructure *head = NULL, **tail = &head;
-   for (const VkBaseInStructure *in = pCreateInfo->pNext; in; in = in->pNext) {
-      if (!features || !(*tail = ralloc_memdup(features, in, vk_structure_type_size(in)))) {
-         ralloc_free(features);
-         wrapper_DestroyDevice(wrapper_device_to_handle(device), &device->vk.alloc);
-         return vk_error(physical_device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-      tail = &(*tail)->pNext;
-   }
-   *tail = NULL;
-   wrapper_create_info.pNext = head;
-   pdf2 = vk_find_struct(head, PHYSICAL_DEVICE_FEATURES_2);
-   VkPhysicalDeviceFeatures local_features = { 0 };
-   if (pCreateInfo->pEnabledFeatures)
-      local_features = *pCreateInfo->pEnabledFeatures;
-   pdf = !pdf2 && (pCreateInfo->pEnabledFeatures || physical_device->emulate_bcn > 1) ?
-      &local_features : NULL;
-   wrapper_create_info.pEnabledFeatures = pdf;
-   if (physical_device->emulate_bcn > 1) {
-      VkPhysicalDeviceFeatures *target = pdf2 ? &pdf2->features : pdf;
-      if (physical_device->etc2_ok)
-         target->textureCompressionETC2 = VK_TRUE;
-      if (physical_device->base_supported_features.textureCompressionASTC_LDR)
-         target->textureCompressionASTC_LDR = VK_TRUE;
-   }
-
+   pdf = (void *)pCreateInfo->pEnabledFeatures;
+   pdf2 = __vk_find_struct((void *)pCreateInfo->pNext,
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+            
 #define DISABLE_FEATURE(f) \
 if (pdf && pdf->f) { \
    pdf->f &= physical_device->base_supported_features.f; \
@@ -1673,8 +1647,6 @@ if (pdf2 && pdf2->features.f) { \
                                                  &query_reset_queues,
                                                  &query_reset_priorities);
       if (result != VK_SUCCESS) {
-         wrapper_core13_free_device_create(core13_storage);
-         ralloc_free(features);
          wrapper_DestroyDevice(wrapper_device_to_handle(device), &device->vk.alloc);
          return vk_error(physical_device, result);
       }
@@ -1687,10 +1659,7 @@ if (pdf2 && pdf2->features.f) { \
    result = physical_device->dispatch_table.CreateDevice(
       physical_device->dispatch_handle, &wrapper_create_info,
          pAllocator, &device->dispatch_handle);
-   if (pdf2)
-      local_features = pdf2->features;
    wrapper_core13_free_device_create(core13_storage);
-   ralloc_free(features);
 
    if (result != VK_SUCCESS) {
       if (wrapper_safe_create_device) {
@@ -1701,8 +1670,6 @@ if (pdf2 && pdf2->features.f) { \
          wrapper_diag_append("[BCN] vkCreateDevice returned %d, retrying without the "
                              "feature chain\n", result);
          wrapper_create_info.pNext = NULL;
-         if (physical_device->emulate_bcn > 1)
-            wrapper_create_info.pEnabledFeatures = &local_features;
          used_fallback_create = true;
          result = physical_device->dispatch_table.CreateDevice(
             physical_device->dispatch_handle, &wrapper_create_info,
@@ -1821,7 +1788,7 @@ if (pdf2 && pdf2->features.f) { \
    bcn_set_astc_hdr(bc6h_hdr && !used_fallback_create);
    if (physical_device->emulate_bcn > 1) {
       char storage[512];
-      bcn_describe_storage(physical_device, storage, sizeof(storage));
+      bcn_describe_storage(storage, sizeof(storage));
       wrapper_diag_append("[BCN] storage %s\n", storage);
       wrapper_diag_append("[BCN] bufferDeviceAddress: base=%d api=%u.%u app=%u.%u requested=%d "
                           "fallback=%d\n",
@@ -2219,52 +2186,6 @@ wrapper_BindBufferMemory2(VkDevice _device,
    return VK_SUCCESS;
 }
 
-static void
-wrapper_log_bind_image_fail(struct wrapper_device *device, VkImage image,
-                            VkDeviceMemory memory, VkDeviceSize offset, VkResult res)
-{
-   struct wrapper_image *wi = get_wrapper_image_from_handle(device, image);
-   VkMemoryRequirements raw = { 0 };
-   device->dispatch_table.GetImageMemoryRequirements(device->dispatch_handle, image, &raw);
-   WRAPPER_LOG(error, "BindImageMemory failed img=%04x fmt=%d->%d %ux%ux%u mips=%u "
-                      "flags=0x%x usage=0x%x mem=%04x off=0x%llx rawSize=0x%llx "
-                      "rawAlign=0x%llx rawBits=0x%x res=%d",
-               (unsigned)((uintptr_t)image & 0xffff),
-               wi ? wi->info.format : 0, wi ? wi->stored_format : 0,
-               wi ? wi->info.extent.width : 0, wi ? wi->info.extent.height : 0,
-               wi ? wi->info.extent.depth : 0, wi ? wi->info.mipLevels : 0,
-               wi ? wi->info.flags : 0, wi ? wi->info.usage : 0,
-               (unsigned)((uintptr_t)memory & 0xffff), (unsigned long long)offset,
-               (unsigned long long)raw.size, (unsigned long long)raw.alignment,
-               raw.memoryTypeBits, res);
-   if (wrapper_diag_on())
-      wrapper_diag_append("[BIND_FAIL] img=%04x fmt=%d->%d %ux%ux%u mips=%u "
-                          "flags=0x%x usage=0x%x mem=%04x off=0x%llx rawSize=0x%llx "
-                          "rawAlign=0x%llx rawBits=0x%x res=%d\n",
-                          (unsigned)((uintptr_t)image & 0xffff),
-                          wi ? wi->info.format : 0, wi ? wi->stored_format : 0,
-                          wi ? wi->info.extent.width : 0, wi ? wi->info.extent.height : 0,
-                          wi ? wi->info.extent.depth : 0, wi ? wi->info.mipLevels : 0,
-                          wi ? wi->info.flags : 0, wi ? wi->info.usage : 0,
-                          (unsigned)((uintptr_t)memory & 0xffff), (unsigned long long)offset,
-                          (unsigned long long)raw.size, (unsigned long long)raw.alignment,
-                          raw.memoryTypeBits, res);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_BindImageMemory(VkDevice _device,
-                        VkImage image,
-                        VkDeviceMemory memory,
-                        VkDeviceSize memoryOffset)
-{
-   VK_FROM_HANDLE(wrapper_device, device, _device);
-   VkResult res = device->dispatch_table.BindImageMemory(device->dispatch_handle,
-                                                         image, memory, memoryOffset);
-   if (res != VK_SUCCESS)
-      wrapper_log_bind_image_fail(device, image, memory, memoryOffset, res);
-   return res;
-}
-
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_BindImageMemory2(VkDevice _device,
                          uint32_t bindInfoCount,
@@ -2299,12 +2220,6 @@ wrapper_BindImageMemory2(VkDevice _device,
 
    VkResult res = device->dispatch_table.BindImageMemory2(device->dispatch_handle,
       bindInfoCount, driver_infos);
-   if (res != VK_SUCCESS) {
-      for (uint32_t i = 0; i < bindInfoCount; i++)
-         wrapper_log_bind_image_fail(device, driver_infos[i].image,
-                                     driver_infos[i].memory,
-                                     driver_infos[i].memoryOffset, res);
-   }
 
    if (statuses) {
       for (uint32_t i = 0; i < bindInfoCount; i++) {
@@ -2350,65 +2265,97 @@ wrapper_image_destroy(struct wrapper_device *device,
    vk_object_free(&device->vk, &device->vk.alloc, wi);
 }
 
-/* Replace the list in place in a private copy of the prefix. The tail
- * belongs to the caller and can be shared unchanged. */
-VkResult
-bcn_substitute_view_formats(struct wrapper_physical_device *pdev, VkImageCreateFlags flags,
-                            const void **chain, void **storage)
+struct bcn_view_format_list {
+   VkImageFormatListCreateInfo list;
+   VkFormat inline_formats[8];
+   VkFormat *formats;
+   union {
+      VkBaseInStructure base;
+      VkExternalMemoryImageCreateInfo external;
+      VkImageStencilUsageCreateInfo stencil;
+      VkImageSwapchainCreateInfoKHR swapchain;
+      VkImageDrmFormatModifierListCreateInfoEXT modifier_list;
+      VkImageDrmFormatModifierExplicitCreateInfoEXT modifier_explicit;
+      struct wsi_image_create_info wsi;
+   } nodes[4];
+};
+
+static size_t
+bcn_chain_node_size(VkStructureType type)
 {
-   const VkImageFormatListCreateInfo *fl =
-      vk_find_struct_const(*chain, IMAGE_FORMAT_LIST_CREATE_INFO);
-   if (!fl || !fl->viewFormatCount)
-      return VK_SUCCESS;
-
-   VkImageFormatListCreateInfo *list = ralloc_memdup(NULL, fl, sizeof(*fl));
-   if (!list)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   *storage = list;
-   VkFormat *formats = ralloc_array(list, VkFormat, fl->viewFormatCount);
-   if (!formats)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   for (uint32_t i = 0; i < fl->viewFormatCount; i++) {
-      VkFormat f = fl->pViewFormats[i];
-      formats[i] = is_emulated_bcn(pdev, f) ? bcn_image_format(pdev, f, flags) : f;
+   switch ((int)type) {
+   case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO:
+      return sizeof(VkExternalMemoryImageCreateInfo);
+   case VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO:
+      return sizeof(VkImageStencilUsageCreateInfo);
+   case VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR:
+      return sizeof(VkImageSwapchainCreateInfoKHR);
+   case VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT:
+      return sizeof(VkImageDrmFormatModifierListCreateInfoEXT);
+   case VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT:
+      return sizeof(VkImageDrmFormatModifierExplicitCreateInfoEXT);
+   case VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA:
+      return sizeof(struct wsi_image_create_info);
+   default:
+      return 0;
    }
-   list->pViewFormats = formats;
-
-   const VkBaseInStructure *head, **link = &head;
-   for (const VkBaseInStructure *s = *chain; (const void *)s != fl; s = s->pNext) {
-      size_t size = s->sType == VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA ?
-         sizeof(struct wsi_image_create_info) : vk_structure_type_size(s);
-      VkBaseInStructure *copy = ralloc_memdup(list, s, size);
-      if (!copy)
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
-      *link = copy;
-      link = &copy->pNext;
-   }
-   *link = (const void *)list;
-   *chain = head;
-   return VK_SUCCESS;
 }
 
-static VkResult
-bcn_translate_image_create_info(struct wrapper_device *device, VkImageCreateInfo *ci,
-                                uint32_t *mip_drop, void **storage)
+static const void *
+bcn_substitute_view_formats(struct wrapper_physical_device *pdev,
+                            const void *chain, struct bcn_view_format_list *out)
 {
-   *mip_drop = 0;
-   if (!is_emulated_bcn(device->physical, ci->format))
-      return VK_SUCCESS;
+   const VkBaseInStructure *node = NULL;
+   unsigned depth = 0;
 
-   wrapper_bcn_gpu_storage_check(device, ci->format);
-   const VkExternalMemoryImageCreateInfo *ext =
-      vk_find_struct_const(ci->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
-   if ((!ext || !ext->handleTypes) && !vk_find_struct_const(ci->pNext, WSI_IMAGE_CREATE_INFO_MESA))
-      *mip_drop = bcn_cap_mip_drop(ci);
-   if (*mip_drop) {
-      ci->extent.width = MAX2(1, ci->extent.width >> *mip_drop);
-      ci->extent.height = MAX2(1, ci->extent.height >> *mip_drop);
-      ci->mipLevels -= *mip_drop;
+   out->formats = NULL;
+   for (const VkBaseInStructure *s = chain; s; s = s->pNext) {
+      if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+         node = s;
+         break;
+      }
+      depth++;
    }
-   ci->format = bcn_image_format(device->physical, ci->format, ci->flags);
-   return bcn_substitute_view_formats(device->physical, ci->flags, &ci->pNext, storage);
+   if (!node)
+      return chain;
+
+   const VkImageFormatListCreateInfo *fl = (const VkImageFormatListCreateInfo *)node;
+   out->formats = fl->viewFormatCount <= ARRAY_SIZE(out->inline_formats) ?
+      out->inline_formats : malloc(fl->viewFormatCount * sizeof(VkFormat));
+   if (!out->formats)
+      return chain;
+
+   for (uint32_t i = 0; i < fl->viewFormatCount; i++) {
+      out->formats[i] = is_emulated_bcn(pdev, fl->pViewFormats[i]) ?
+         get_format_for_bcn(fl->pViewFormats[i]) : fl->pViewFormats[i];
+      if (wrapper_diag_on() && out->formats[i] != fl->pViewFormats[i])
+         wrapper_diag_append("[FMT] CreateImage view format[%u] %d -> %d (copy)\n",
+            i, fl->pViewFormats[i], out->formats[i]);
+   }
+   out->list = *fl;
+   out->list.pViewFormats = out->formats;
+
+   const VkBaseInStructure *s = chain;
+   bool copied = depth <= ARRAY_SIZE(out->nodes);
+   for (unsigned i = 0; copied && i < depth; i++, s = s->pNext) {
+      size_t size = bcn_chain_node_size(s->sType);
+      if (!size)
+         copied = false;
+      else
+         memcpy(&out->nodes[i], s, size);
+   }
+
+   if (!copied) {
+      if (wrapper_diag_on())
+         wrapper_diag_append("[FMT] CreateImage view format list behind an unknown struct, prepending copy\n");
+      out->list.pNext = chain;
+      return &out->list;
+   }
+
+   for (unsigned i = 0; i < depth; i++)
+      out->nodes[i].base.pNext = i + 1 < depth ?
+         &out->nodes[i + 1].base : (const VkBaseInStructure *)&out->list;
+   return depth ? (const void *)&out->nodes[0] : (const void *)&out->list;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -2424,7 +2371,7 @@ wrapper_CreateImage(VkDevice _device,
    bool is_wsi_image = false;
    VkExternalMemoryHandleTypeFlags handle_types = 0;
    uint32_t mip_drop = 0;
-   void *storage = NULL;
+   struct bcn_view_format_list view_formats = { .formats = NULL };
 
    // Wrapper specific extension for B8G8R8A8 AHB img emulation for the swapchain
    VkBaseInStructure *prev = (VkBaseInStructure *) pCreateInfo;
@@ -2455,17 +2402,42 @@ wrapper_CreateImage(VkDevice _device,
     * so a copy taken earlier would still pass the unknown struct to the
     * driver. */
    create_info = *pCreateInfo;
-   res = bcn_translate_image_create_info(device, &create_info, &mip_drop, &storage);
-   if (res == VK_SUCCESS)
-      res = device->dispatch_table.CreateImage(device->dispatch_handle,
-                                               &create_info, pAllocator, pImage);
-   ralloc_free(storage);
+
+   if (is_emulated_bcn(device->physical, pCreateInfo->format)) {
+      wrapper_bcn_gpu_storage_check(device, pCreateInfo->format);
+      create_info.format = get_format_for_bcn(pCreateInfo->format);
+      /* Typeless BC textures need both UNORM and SRGB views. Their backing
+       * formats remain a compatible pair after decoding or ASTC transcoding,
+       * so retain MUTABLE_FORMAT along with the translated view format list. */
+
+      if (wrapper_diag_on())
+         wrapper_diag_append(
+            "[FMT] CreateImage fmt=%d -> %d flags=0x%x usage=0x%x %ux%u mips=%u layers=%u\n",
+            pCreateInfo->format, create_info.format, pCreateInfo->flags,
+            pCreateInfo->usage, pCreateInfo->extent.width,
+            pCreateInfo->extent.height, pCreateInfo->mipLevels,
+            pCreateInfo->arrayLayers);
+
+      create_info.pNext = bcn_substitute_view_formats(device->physical,
+         create_info.pNext, &view_formats);
+
+      if (!handle_types && !is_wsi_image)
+         mip_drop = bcn_cap_mip_drop(pCreateInfo);
+      if (mip_drop) {
+         create_info.extent.width = MAX2(1, pCreateInfo->extent.width >> mip_drop);
+         create_info.extent.height = MAX2(1, pCreateInfo->extent.height >> mip_drop);
+         create_info.mipLevels = pCreateInfo->mipLevels - mip_drop;
+      }
+   }
+
+   res = device->dispatch_table.CreateImage(device->dispatch_handle,
+      &create_info, pAllocator, pImage);
+
+   if (view_formats.formats != view_formats.inline_formats)
+      free(view_formats.formats);
+
    if (res != VK_SUCCESS) {
-      WRAPPER_LOG(error, "CreateImage fmt=%d -> %d flags=0x%x usage=0x%x "
-                         "%ux%ux%u mips=%u VkResult=%d",
-                  pCreateInfo->format, create_info.format, create_info.flags,
-                  create_info.usage, create_info.extent.width, create_info.extent.height,
-                  create_info.extent.depth, create_info.mipLevels, res);
+      WRAPPER_LOG(error, "Failed to create image, res %d", res);
       return res;
    }
 
@@ -2482,7 +2454,6 @@ wrapper_CreateImage(VkDevice _device,
 
    wi->device = device;
    wi->info = *pCreateInfo;
-   wi->stored_format = create_info.format;
    wi->dispatch_handle = *pImage;
    wi->is_emulated_bgra8 = is_emulated_bgra8;
    wi->is_wsi_image = is_wsi_image;
@@ -2513,25 +2484,34 @@ wrapper_device_image_memory_requirements(struct wrapper_device *device,
       VkMemoryRequirements2 *pMemoryRequirements)
 {
    VkDeviceImageMemoryRequirements info = *pInfo;
-   VkImageCreateInfo ci = *pInfo->pCreateInfo;
-   info.pCreateInfo = &ci;
-   uint32_t mip_drop;
-   void *storage = NULL;
-   VkResult res = bcn_translate_image_create_info(device, &ci, &mip_drop, &storage);
-   if (res == VK_SUCCESS && device->dispatch_table.GetDeviceImageMemoryRequirements) {
+   VkImageCreateInfo ci;
+
+   if (pInfo->pCreateInfo &&
+       is_emulated_bcn(device->physical, pInfo->pCreateInfo->format)) {
+      ci = *pInfo->pCreateInfo;
+      wrapper_bcn_gpu_storage_check(device, pInfo->pCreateInfo->format);
+      ci.format = get_format_for_bcn(pInfo->pCreateInfo->format);
+      ci.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      ci.pNext = NULL;
+      uint32_t mip_drop = vk_find_struct_const(pInfo->pCreateInfo->pNext,
+         EXTERNAL_MEMORY_IMAGE_CREATE_INFO) ? 0 : bcn_cap_mip_drop(pInfo->pCreateInfo);
+      if (mip_drop) {
+         ci.extent.width = MAX2(1, ci.extent.width >> mip_drop);
+         ci.extent.height = MAX2(1, ci.extent.height >> mip_drop);
+         ci.mipLevels -= mip_drop;
+      }
+      info.pCreateInfo = &ci;
+   }
+
+   if (device->dispatch_table.GetDeviceImageMemoryRequirements) {
       device->dispatch_table.GetDeviceImageMemoryRequirements(device->dispatch_handle,
-                                                              &info, pMemoryRequirements);
-      ralloc_free(storage);
+         &info, pMemoryRequirements);
       return;
    }
 
    VkImage image;
-   if (res == VK_SUCCESS)
-      res = device->dispatch_table.CreateImage(device->dispatch_handle, &ci, NULL, &image);
-   ralloc_free(storage);
-   if (res != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Image memory requirements fmt=%d -> %d VkResult=%d",
-                  pInfo->pCreateInfo->format, ci.format, res);
+   if (device->dispatch_table.CreateImage(device->dispatch_handle, info.pCreateInfo,
+                                          NULL, &image) != VK_SUCCESS) {
       pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){ 0 };
       return;
    }
@@ -2615,10 +2595,8 @@ wrapper_CreateImageView(VkDevice _device,
    VkResult result;
 
    if (is_emulated_bcn(device->physical, pCreateInfo->format)) {
-      struct wrapper_image *wi = get_wrapper_image_from_handle(device, pCreateInfo->image);
-      create_info.format = bcn_image_format(device->physical, pCreateInfo->format,
-                                            wi ? wi->info.flags : 0);
-      bcn_view_swizzle(pCreateInfo->format, create_info.format, &create_info.components);
+      create_info.format = get_format_for_bcn(pCreateInfo->format);
+      bcn_view_swizzle(pCreateInfo->format, &create_info.components);
       if (wrapper_diag_on())
          wrapper_diag_append("[FMT] CreateImageView fmt=%d -> %d type=%d\n",
             pCreateInfo->format, create_info.format, pCreateInfo->viewType);
@@ -6335,7 +6313,7 @@ wrapper_AllocateCommandBuffers(VkDevice _device,
 /* Dropped (capped) mips skip the transcode but still leave their .src. */
 static void
 wrapper_bcn_note_dropped(struct wrapper_device *device, struct wrapper_buffer *wb,
-                         VkFormat format, VkFormat stored, uint32_t mip_drop, uint32_t regionCount,
+                         VkFormat format, uint32_t mip_drop, uint32_t regionCount,
                          const VkBufferImageCopy *pRegions)
 {
    if (!bcn_cache_enabled() || !bcn_upload_enabled() || wb->device_only)
@@ -6355,7 +6333,7 @@ wrapper_bcn_note_dropped(struct wrapper_device *device, struct wrapper_buffer *w
          continue;
       int w = r->imageExtent.width;
       bcn_cache_note_source(src_ptr, w, r->imageExtent.height,
-         r->bufferRowLength ? (int)r->bufferRowLength : w, format, stored,
+         r->bufferRowLength ? (int)r->bufferRowLength : w, format,
          (int)r->bufferOffset);
    }
 
@@ -6537,7 +6515,7 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
                     struct wrapper_buffer *wb,
                     VkImage dstImage,
                     VkImageLayout dstLayout,
-                    VkFormat format, VkFormat stored,
+                    VkFormat format,
                     uint32_t regionCount,
                     const VkBufferImageCopy *pRegions)
 {
@@ -6564,7 +6542,7 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
       int h = copy_region.imageExtent.height;
       int offset = copy_region.bufferOffset;
       uint32_t slices = wrapper_bcn_region_slices(&copy_region);
-      VkDeviceSize slice_size = bcn_upload_size(stored, w, h);
+      VkDeviceSize slice_size = bcn_upload_size(format, w, h);
       VkDeviceSize upload_size = slice_size * slices;
 
       struct wrapper_buffer *staging_wb =
@@ -6582,7 +6560,7 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
       __atomic_add_fetch(&wrapper_bcn_fg_busy, 1, __ATOMIC_RELAXED);
       for (uint32_t s = 0; s < slices; s++)
          decompress_bcn_format(src_base,
-            (char *)staging_wb->mapped_address + s * slice_size, w, h, src_w, format, stored,
+            (char *)staging_wb->mapped_address + s * slice_size, w, h, src_w, format,
             (int)(offset + s * src_slice));
       __atomic_sub_fetch(&wrapper_bcn_fg_busy, 1, __ATOMIC_RELAXED);
 
@@ -6598,7 +6576,7 @@ wrapper_bcn_cpu_copy_regions(struct wrapper_command_buffer *wcb,
          if (tex_diag) {
             static int tex_n = 0;
             struct wrapper_image *twi = get_wrapper_image_from_handle_locked(device, dstImage);
-            VkFormat tgt = stored;
+            VkFormat tgt = get_format_for_bcn(format);
             /* Write to stderr, which for a D3D process is redirected into the
              * diag file (wrapper_emit_diag), so this lands in the one file. */
             fprintf(stderr,
@@ -6646,29 +6624,15 @@ wrapper_bcn_do_copy_regions(struct wrapper_command_buffer *wcb,
                     const VkBufferImageCopy *pRegions)
 {
    bool gpu = wrapper_bcn_gpu_path();
-   VkFormat stored = wi->stored_format;
-   bool etc2 = is_etc2_eac(stored);
    for (uint32_t i = 0; i < regionCount; i++) {
-      /* Tiny ETC2/EAC uploads (<= 64 blocks, e.g. 32x32 mip tail) transcode
-       * directly on CPU in microseconds, avoiding 2 transient GPU buffers,
-       * compute dispatch, and barriers while preserving identical stored format. */
-      bool etc2_small_cpu = false;
-      if (etc2 && !wb->device_only) {
-         uint64_t blks = (uint64_t)((pRegions[i].imageExtent.width + 3) / 4) *
-                         ((pRegions[i].imageExtent.height + 3) / 4) *
-                         wrapper_bcn_region_slices(&pRegions[i]);
-         if (blks <= 64)
-            etc2_small_cpu = true;
-      }
       /* the GPU path, or a region that has to be merged into whole ASTC blocks */
-      if (!etc2_small_cpu &&
-          (gpu || wb->device_only || wrapper_bcn_gpu_misaligned(wi, &pRegions[i])) &&
+      if ((gpu || wb->device_only || wrapper_bcn_gpu_misaligned(wi, &pRegions[i])) &&
           wrapper_bcn_gpu_upload(wcb, wi, wb, dstLayout, 1, &pRegions[i]))
          continue;
       wrapper_bcn_hq_write(device, wi, &pRegions[i].imageSubresource, pRegions[i].imageOffset,
                            pRegions[i].imageExtent);
       wrapper_bcn_cpu_copy_regions(wcb, device, wb, wi->dispatch_handle, dstLayout,
-                                   wi->info.format, stored, 1, &pRegions[i]);
+                                   wi->info.format, 1, &pRegions[i]);
    }
 }
 
@@ -6698,10 +6662,11 @@ wrapper_bcn_do_copy(struct wrapper_command_buffer *wcb,
       uint32_t kept = bcn_cap_copy_regions(mip_drop, pRegions + i, chunk, capped);
       dropped |= kept != chunk;
       if (kept)
-         wrapper_bcn_do_copy_regions(wcb, device, wb, wi, dstLayout, kept, capped);
+         wrapper_bcn_cpu_copy_regions(wcb, device, wb, wi->dispatch_handle, dstLayout, format,
+            kept, capped);
    }
    if (dropped)
-      wrapper_bcn_note_dropped(device, wb, format, wi->stored_format, mip_drop, regionCount, pRegions);
+      wrapper_bcn_note_dropped(device, wb, format, mip_drop, regionCount, pRegions);
 }
 
 /* Append a line to the per-game diag file and mirror to logcat, when
@@ -6755,7 +6720,7 @@ wrapper_diag_log_copy(struct wrapper_device *device, VkImage dstImage,
       "[COPY] img=%04x fmt=%d emulated=%d -> stored=%d %ux%u mip=%u rowLen=%u"
       " tiling=%d usage=0x%x mips=%u bufTracked=%d regions=%u\n",
       (unsigned)((uintptr_t)dstImage & 0xffff), req, emu,
-      wi->stored_format, w, h, mip, rowLen,
+      emu ? get_format_for_bcn(req) : req, w, h, mip, rowLen,
       (int)wi->info.tiling, wi->info.usage, wi->info.mipLevels,
       wb ? 1 : 0, regionCount);
 }

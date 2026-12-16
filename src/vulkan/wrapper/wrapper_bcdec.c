@@ -1,5 +1,4 @@
 #include "wrapper_bcdec.h"
-#include "wrapper_bcn_etc2.h"
 #include "wrapper_bcn_gpu.h"
 #include "wrapper_log.h"
 #include "wrapper_util.h"
@@ -181,54 +180,6 @@ bcn_set_astc_hdr(int on)
    __atomic_store_n(&bcn_astc_hdr, on, __ATOMIC_RELAXED);
 }
 
-int
-bcn_policy_etc2(void)
-{
-   static int e = -1;
-   if (e == -1) {
-      const char *env = getenv("WRAPPER_BCN_ETC2");
-      e = env ? (atoi(env) != 0) : 1;
-   }
-   return astc_enabled() && e;
-}
-
-int
-is_etc2_eac(VkFormat format)
-{
-   switch (format) {
-   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
-   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
-   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
-   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
-   case VK_FORMAT_EAC_R11_UNORM_BLOCK:
-   case VK_FORMAT_EAC_R11_SNORM_BLOCK:
-   case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
-   case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
-      return 1;
-   default:
-      return 0;
-   }
-}
-
-int
-bcn_etc2_block_bytes(VkFormat format)
-{
-   switch (format) {
-   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
-   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
-   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
-   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
-   case VK_FORMAT_EAC_R11_UNORM_BLOCK:
-   case VK_FORMAT_EAC_R11_SNORM_BLOCK:
-      return 8;
-   case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
-   case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
-      return 16;
-   default:
-      return 0;
-   }
-}
-
 /* ASTC block edge for a BCn format: the policy entry, else the largest block
  * that is not bigger than the BC block in bits per texel. BC1 and BC4 hold
  * 4 bits per texel, so they take 6x6 (3.56); the 8-bit formats take 4x4.
@@ -299,7 +250,6 @@ struct bcn_decode_job {
    int texel_size;
    VkFormat format;
    int for_astc;
-   int for_etc2;
 };
 
 static int
@@ -389,13 +339,6 @@ bcn_decode_rg_rgba(VkFormat format, const char *src, unsigned char *dst, int str
 static void
 bcn_decode_rows(const struct bcn_decode_job *job, int by_start, int by_end)
 {
-   if (job->for_etc2) {
-      wrapper_bcn_transcode_etc2_rows((const uint8_t *)job->src, job->dst,
-                                      job->block_x, job->block_x_src,
-                                      by_start, by_end, job->format);
-      return;
-   }
-
    __attribute__((aligned(64))) uint8_t strip_buf[BCN_STRIP_BUF_BYTES];
 
    const char *src = job->src;
@@ -759,43 +702,9 @@ wrapper_bcn_store_4x4_decoded(void)
 }
 
 VkFormat
-get_format_for_bcn(struct wrapper_physical_device *pdev, VkFormat bcn_format)
+get_format_for_bcn(VkFormat bcn_format)
 {
    if (astc_enabled()) {
-      if (pdev->etc2_ok) {
-         switch (bcn_format) {
-         case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-            if (!bcn_policy_block(BCN_POL_BC1) && !astc_block8())
-               return VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
-            break;
-         case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
-            if (!bcn_policy_block(BCN_POL_BC1) && !astc_block8())
-               return VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK;
-            break;
-         case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-            if (!bcn_policy_block(BCN_POL_BC1) && !astc_block8())
-               return VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;
-            break;
-         case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-            if (!bcn_policy_block(BCN_POL_BC1) && !astc_block8())
-               return VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK;
-            break;
-         case VK_FORMAT_BC4_UNORM_BLOCK:
-         case VK_FORMAT_BC4_SNORM_BLOCK:
-            if (!bcn_policy_block(BCN_POL_BC4) && !astc_block8())
-               return bcn_format == VK_FORMAT_BC4_SNORM_BLOCK ?
-                  VK_FORMAT_EAC_R11_SNORM_BLOCK : VK_FORMAT_EAC_R11_UNORM_BLOCK;
-            break;
-         case VK_FORMAT_BC5_UNORM_BLOCK:
-         case VK_FORMAT_BC5_SNORM_BLOCK:
-            if (!bcn_policy_block(BCN_POL_BC5))
-               return bcn_format == VK_FORMAT_BC5_SNORM_BLOCK ?
-                  VK_FORMAT_EAC_R11G11_SNORM_BLOCK : VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
-            break;
-         default:
-            break;
-         }
-      }
       int idx = -1;
       switch (bcn_format) {
       case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
@@ -841,23 +750,9 @@ get_format_for_bcn(struct wrapper_physical_device *pdev, VkFormat bcn_format)
    return get_decode_format_for_bcn(bcn_format);
 }
 
-/* ASTC has no signed counterpart. A mutable BC4/5 image must also
- * accommodate its other signedness, even without an explicit view list. */
-VkFormat
-bcn_image_format(struct wrapper_physical_device *pdev, VkFormat format, VkImageCreateFlags flags)
-{
-   VkFormat stored = get_format_for_bcn(pdev, format);
-   if ((flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && is_astc(stored) &&
-       (format == VK_FORMAT_BC4_UNORM_BLOCK || format == VK_FORMAT_BC5_UNORM_BLOCK))
-      return get_decode_format_for_bcn(format);
-   return stored;
-}
-
 static double
 bcn_stored_bits_per_texel(VkFormat img)
 {
-   if (is_etc2_eac(img))
-      return bcn_etc2_block_bytes(img) / 2.0;
    if (is_astc_6x6(img))
       return 128.0 / 36.0;
    if (is_astc_8x8(img))
@@ -870,17 +765,6 @@ bcn_stored_bits_per_texel(VkFormat img)
 static const char *
 bcn_stored_name(VkFormat img)
 {
-   switch (img) {
-   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
-   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK: return "etc2";
-   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
-   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK: return "etc2a1";
-   case VK_FORMAT_EAC_R11_UNORM_BLOCK: return "eac_r11";
-   case VK_FORMAT_EAC_R11_SNORM_BLOCK: return "eac_r11s";
-   case VK_FORMAT_EAC_R11G11_UNORM_BLOCK: return "eac_rg11";
-   case VK_FORMAT_EAC_R11G11_SNORM_BLOCK: return "eac_rg11s";
-   default: break;
-   }
    if (is_astc_6x6(img)) return "astc6x6";
    if (is_astc_8x8(img)) return "astc8x8";
    if (is_astc_hdr_4x4(img)) return "astc4x4hdr";
@@ -898,7 +782,7 @@ bcn_stored_name(VkFormat img)
 
 /* Storage format and size relative to the BC data for each BC format. */
 void
-bcn_describe_storage(struct wrapper_physical_device *pdev, char *buf, size_t size)
+bcn_describe_storage(char *buf, size_t size)
 {
    static const struct { VkFormat f; const char *name; } fmts[] = {
       { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, "bc1" }, { VK_FORMAT_BC2_UNORM_BLOCK, "bc2" },
@@ -909,7 +793,7 @@ bcn_describe_storage(struct wrapper_physical_device *pdev, char *buf, size_t siz
    };
    size_t n = snprintf(buf, size, "cpus=%ld", sysconf(_SC_NPROCESSORS_CONF));
    for (unsigned i = 0; i < sizeof(fmts) / sizeof(fmts[0]) && n < size; i++) {
-      VkFormat img = get_format_for_bcn(pdev, fmts[i].f);
+      VkFormat img = get_format_for_bcn(fmts[i].f);
       double bc = get_block_size(fmts[i].f) / 2.0;
       n += snprintf(buf + n, size - n, " %s=%s(%.2fx)", fmts[i].name,
                     bcn_stored_name(img), bcn_stored_bits_per_texel(img) / bc);
@@ -920,7 +804,7 @@ bcn_describe_storage(struct wrapper_physical_device *pdev, char *buf, size_t siz
  * (L, L, L, 1) and (L, L, L, A); compose the view swizzle so they read as
  * (r, 0, 0, 1) and (r, g, 0, 1) like the BC formats. */
 void
-bcn_view_swizzle(VkFormat bcn_format, VkFormat stored, VkComponentMapping *m)
+bcn_view_swizzle(VkFormat bcn_format, VkComponentMapping *m)
 {
    static const VkComponentSwizzle l[4] = {
       VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ZERO,
@@ -931,7 +815,7 @@ bcn_view_swizzle(VkFormat bcn_format, VkFormat stored, VkComponentMapping *m)
       VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE,
    };
    const VkComponentSwizzle *map;
-   if (!is_astc(stored))
+   if (!is_astc(get_format_for_bcn(bcn_format)))
       return;
    if (bcn_format == VK_FORMAT_BC4_UNORM_BLOCK)
       map = l;
@@ -952,10 +836,9 @@ bcn_view_swizzle(VkFormat bcn_format, VkFormat stored, VkComponentMapping *m)
 /* Bytes needed to hold the transcoded upload for a w*h mip of this BCn format:
  * ASTC block bytes for ASTC targets, else linear decoded size. */
 size_t
-bcn_upload_size(VkFormat img, int w, int h)
+bcn_upload_size(VkFormat bcn_format, int w, int h)
 {
-   if (is_etc2_eac(img))
-      return (size_t)((w + 3) / 4) * ((h + 3) / 4) * bcn_etc2_block_bytes(img);
+   VkFormat img = get_format_for_bcn(bcn_format);
    if (is_astc_6x6(img))
       return (size_t)((w + 5) / 6) * ((h + 5) / 6) * 16;
    if (is_astc_8x8(img))
@@ -1085,20 +968,6 @@ bcn_cache_out_tag(VkFormat image_format)
    if (is_astc_hdr_4x4(image_format))
       return "h4";
    switch (image_format) {
-   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
-   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
-      return "e2";
-   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
-   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
-      return "e2a";
-   case VK_FORMAT_EAC_R11_UNORM_BLOCK:
-      return "er11";
-   case VK_FORMAT_EAC_R11_SNORM_BLOCK:
-      return "er11s";
-   case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
-      return "erg11";
-   case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
-      return "erg11s";
    case VK_FORMAT_R8G8B8A8_UNORM:
    case VK_FORMAT_R8G8B8A8_SRGB:
       return "rgba8";
@@ -1492,9 +1361,10 @@ wrapper_bcn_astc4_direct(VkFormat format, const uint8_t *blk, uint8_t out[16])
 /* astcenc encode of tightly packed BC blocks (w x h texels) to the image's
  * ASTC format, on the given number of threads and at the given quality. */
 int
-wrapper_bcn_astc_encode_cpu(const void *blocks, int w, int h, VkFormat format, VkFormat img,
-                            uint8_t *out, size_t len, unsigned threads, float quality)
+wrapper_bcn_astc_encode_cpu(const void *blocks, int w, int h, VkFormat format, uint8_t *out,
+                            size_t len, unsigned threads, float quality)
 {
+   VkFormat img = get_format_for_bcn(format);
    int hdr = bcn_astc_kind(format) == WRAPPER_ASTC_HDR_RGB;
    uint8_t *texels = malloc((size_t)w * h * (hdr ? 8 : 4));
    if (!texels)
@@ -1516,8 +1386,13 @@ wrapper_bcn_decode_for_astc(const void *blocks, int w, int h, int block_x_src, V
 }
 
 void
-decompress_bcn_format(void *srcBuffer, void *dstBuffer, int w, int h, int src_w,
-                      VkFormat format, VkFormat img, int offset)
+decompress_bcn_format(void *srcBuffer,
+					  void *dstBuffer,
+					  int w,
+					  int h,
+					  int src_w,
+					  VkFormat format,
+					  int offset)
 {
    static int wrapper_mark_bcn =  -1;
    static int wrapper_use_bcn_cache = -1;
@@ -1534,8 +1409,8 @@ decompress_bcn_format(void *srcBuffer, void *dstBuffer, int w, int h, int src_w,
       wrapper_cache_path = (env && env[0]) ? env : wrapper_get_cache_dir();
    }
 
+   VkFormat img = get_format_for_bcn(format);
    int astc = is_astc(img) || is_astc_hdr_4x4(img);
-   int etc2 = is_etc2_eac(img);
    int texel_size = get_texel_size_for_format(img);
    int block_size = get_block_size(format);
    int block_x = (w + 3) / 4;
@@ -1543,11 +1418,11 @@ decompress_bcn_format(void *srcBuffer, void *dstBuffer, int w, int h, int src_w,
    int block_x_src = ((src_w > 0 ? src_w : w) + 3) / 4;
    int block_y = (h + 3) / 4;
    int stride = w * texel_size;
-   int uncompressed_size = (int)bcn_upload_size(img, w, h);
+   int uncompressed_size = (int)bcn_upload_size(format, w, h);
    char *src = srcBuffer + offset;
    char *dst = dstBuffer;
 
-   if (wrapper_mark_bcn && !astc && !etc2) {
+   if (wrapper_mark_bcn && !astc) {
       WRAPPER_LOG(bcn, "Filling %dx%d BCn %d texture with custom color", w, h, format);
 
       for (int i = 0; i < h; i++) {
@@ -1628,7 +1503,7 @@ decompress_bcn_format(void *srcBuffer, void *dstBuffer, int w, int h, int src_w,
    if (wrapper_use_bcn_cache) {
       CREATE_FOLDER(wrapper_cache_path, 0700);
       cache_filename = bcn_cache_filename(wrapper_cache_path, format,
-         img, w, h, src, block_x, block_y, block_x_src,
+         get_format_for_bcn(format), w, h, src, block_x, block_y, block_x_src,
          block_size);
       int cache_raw = 0;
       if (cache_filename &&
@@ -1644,23 +1519,7 @@ decompress_bcn_format(void *srcBuffer, void *dstBuffer, int w, int h, int src_w,
    }
 
 
-   if (etc2) {
-      struct bcn_decode_job job = {
-         .src = src,
-         .dst = (uint8_t *)dst,
-         .w = w,
-         .h = h,
-         .block_x = block_x,
-         .block_x_src = block_x_src,
-         .block_y = block_y,
-         .dst_stride = block_x * bcn_etc2_block_bytes(img),
-         .texel_size = 4,
-         .format = format,
-         .for_astc = 0,
-         .for_etc2 = 1,
-      };
-      bcn_decode_dispatch(&job);
-   } else if (astc) {
+   if (astc) {
       int hdr_in = bcn_astc_kind(format) == WRAPPER_ASTC_HDR_RGB;
       uint8_t *texels = malloc((size_t)w * h * (hdr_in ? 8 : 4));
       if (texels) {
@@ -1813,7 +1672,7 @@ bcn_cache_enabled(void)
  * its cache key so the server pack stays complete for uncapped devices. */
 void
 bcn_cache_note_source(void *srcBuffer, int w, int h, int src_w,
-                      VkFormat format, VkFormat img, int offset)
+                      VkFormat format, int offset)
 {
    if (!bcn_cache_enabled() || !bcn_upload_enabled() || w < 8 || h < 8)
       return;
@@ -1825,7 +1684,7 @@ bcn_cache_note_source(void *srcBuffer, int w, int h, int src_w,
    int block_y = (h + 3) / 4;
    int block_x_src = ((src_w > 0 ? src_w : w) + 3) / 4;
    CREATE_FOLDER(dir, 0700);
-   char *name = bcn_cache_filename(dir, format, img, w, h,
+   char *name = bcn_cache_filename(dir, format, get_format_for_bcn(format), w, h,
                                    src, block_x, block_y, block_x_src, block_size);
    if (name && !bcn_cache_source_exists(name))
       bcn_cache_write_source(name, src, block_x, block_y, block_x_src, block_size);

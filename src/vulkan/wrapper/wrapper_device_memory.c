@@ -673,16 +673,6 @@ wrapper_AllocateMemory(VkDevice _device,
       // VkImportMemoryFdInfoKHR / VkExportMemoryAllocateInfo could crash the driver
       unlink_memory_alloc_info_pnext(&memory_allocate_info, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
    }
-   if (device->physical->properties2.properties.vendorID == 0x144d &&
-       !dedicated_allocate_info &&
-       memory_allocate_info.allocationSize >= 65536) {
-      /* Samsung Xclipse 940 (AMD RDNA3 PAL) rejects vkBindImageMemory with
-       * VK_ERROR_UNKNOWN (-13) when a sub-allocated image lands at the exact
-       * tail of a VkDeviceMemory chunk (offset + size == allocationSize).
-       * Pad the backing allocation by 64 KB while keeping mem->alloc_size at
-       * the caller's size so EXT_map_memory_placed maps the exact VA range. */
-      memory_allocate_info.allocationSize += 65536;
-   }
    
    if (strstr(device->physical->resource_type, "ahb")) {
       WRAPPER_LOG(info, "Using AHardwareBuffer memory backend");
@@ -750,23 +740,7 @@ out:
    simple_mtx_unlock(&device->resource_mutex);
    return result;
 
-fallback: {
-   VkMemoryAllocateInfo xclipse_allocate_info;
-   if (device->physical->properties2.properties.vendorID == 0x144d &&
-       pAllocateInfo->allocationSize >= 65536 &&
-       !vk_find_struct_const(pAllocateInfo, IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID) &&
-       !vk_find_struct_const(pAllocateInfo, IMPORT_MEMORY_FD_INFO_KHR) &&
-       !vk_find_struct_const(pAllocateInfo, EXPORT_MEMORY_ALLOCATE_INFO) &&
-       !vk_find_struct_const(pAllocateInfo, MEMORY_DEDICATED_ALLOCATE_INFO)) {
-      /* Samsung Xclipse 940 (AMD RDNA3 PAL) rejects vkBindImageMemory with
-       * VK_ERROR_UNKNOWN (-13) whenever a sub-allocated image lands at the
-       * exact tail of a VkDeviceMemory chunk (offset + size == allocationSize).
-       * Pad non-external, non-placed allocations by 64 KB so image binds never
-       * touch the allocation boundary. */
-      xclipse_allocate_info = *pAllocateInfo;
-      xclipse_allocate_info.allocationSize += 65536;
-      pAllocateInfo = &xclipse_allocate_info;
-   }
+fallback:
    result = device->dispatch_table.AllocateMemory(device->dispatch_handle,
       pAllocateInfo, pAllocator, pMemory);
    if (result == VK_SUCCESS && !(property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
@@ -775,7 +749,6 @@ fallback: {
       simple_mtx_unlock(&device->resource_mutex);
    }
    return result;
-}
 }
 
 bool

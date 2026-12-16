@@ -199,7 +199,7 @@ hq_worker(void *arg)
                                                          __ATOMIC_RELAXED) < 500.0;
             ok = wrapper_bcn_astc_encode_cpu(job->in + l * job->layer_in +
                                                 (size_t)(y / 4) * ((w + 3) / 4) * bb,
-                                             w, sh, job->format, job->stored,
+                                             w, sh, job->format,
                                              job->out + l * job->layer_out +
                                                 (size_t)(y / job->block) * out_row,
                                              job->layer_out - (size_t)(y / job->block) * out_row,
@@ -375,7 +375,7 @@ wrapper_bcn_hq_capture(struct wrapper_command_buffer *wcb, struct wrapper_image 
    j->block = block;
    j->layer_in = layer_in;
    j->layer_out = layer_out;
-   j->stored = wi->stored_format;
+   j->stored = get_format_for_bcn(format);
    j->whole = layers == 1 && !c->imageOffset.x && !c->imageOffset.y && !c->imageOffset.z &&
               w == MAX2(1u, wi->info.extent.width >> c->imageSubresource.mipLevel) &&
               h == MAX2(1u, wi->info.extent.height >> c->imageSubresource.mipLevel);
