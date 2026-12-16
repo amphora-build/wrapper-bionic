@@ -673,6 +673,16 @@ wrapper_AllocateMemory(VkDevice _device,
       // VkImportMemoryFdInfoKHR / VkExportMemoryAllocateInfo could crash the driver
       unlink_memory_alloc_info_pnext(&memory_allocate_info, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
    }
+   if (device->physical->properties2.properties.vendorID == 0x144d &&
+       !dedicated_allocate_info &&
+       memory_allocate_info.allocationSize >= 65536) {
+      /* Samsung Xclipse 940 (AMD RDNA3 PAL) rejects vkBindImageMemory with
+       * VK_ERROR_UNKNOWN (-13) when a sub-allocated image lands at the exact
+       * tail of a VkDeviceMemory chunk (offset + size == allocationSize).
+       * Pad the backing allocation by 64 KB while keeping mem->alloc_size at
+       * the caller's size so EXT_map_memory_placed maps the exact VA range. */
+      memory_allocate_info.allocationSize += 65536;
+   }
    
    if (strstr(device->physical->resource_type, "ahb")) {
       WRAPPER_LOG(info, "Using AHardwareBuffer memory backend");

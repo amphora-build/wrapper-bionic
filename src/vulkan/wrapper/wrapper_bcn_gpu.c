@@ -999,7 +999,8 @@ bcn_tools_start(struct wrapper_device *device)
                 pthread_create(&device->bcn_tool_thread[0], NULL, bcn_tools_worker, device) == 0;
       device->bcn_tool_threads = ok;
       long cores = sysconf(_SC_NPROCESSORS_ONLN);
-      uint32_t want = cores >= 6 ? 4 : cores > 2 ? 2 : 1;
+      bool is_mali = device->physical->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY;
+      uint32_t want = is_mali ? 1 : cores >= 6 ? 4 : cores > 2 ? 2 : 1;
       while (ok && device->bcn_tool_threads < want &&
              pthread_create(&device->bcn_tool_thread[device->bcn_tool_threads], NULL,
                             bcn_tools_worker, device) == 0)
@@ -1074,7 +1075,10 @@ wrapper_bcn_gpu_prebuild(struct wrapper_device *device)
    if (device->physical->emulate_bcn < 2 || !wrapper_bcn_gpu_path() || !device->bcn_bda ||
        !device->bcn_queue)
       return;
-   uint32_t mask = 1u << BCN_SLOT_DECODE;
+   /* Leave BCN_SLOT_DECODE to build lazily on first BC2/3/6H/7 upload rather
+    * than prebuilding at device creation; short-lived probes and ETC2/EAC-only
+    * titles never pay for it, and Mali r53 avoids blocking vkDestroyDevice. */
+   uint32_t mask = 0;
    for (uint32_t i = 0; i < ARRAY_SIZE(formats); i++) {
       if (!is_emulated_bcn(device->physical, formats[i]))
          continue;
@@ -1087,6 +1091,8 @@ wrapper_bcn_gpu_prebuild(struct wrapper_device *device)
       else if (astc)
          mask |= 1u << (astc == 4 ? BCN_SLOT_ASTC4 : astc == 6 ? BCN_SLOT_ASTC6 : BCN_SLOT_ASTC8);
    }
+   if (!mask)
+      return;
    if (!bcn_tools_start(device))
       return;
    pthread_mutex_lock(&device->bcn_tool_lock);
